@@ -256,7 +256,7 @@ class Gen:
             cases = ' '.join(f'case {h:#x}u: goto L_{h:x};' for h in hs)
             pro = f'  SEH_FRAME({f.entry:#x}u) {{ switch (rf_.target) {{ {cases} default: guest_bad_resume(c, rf_.target); }} }}\n'
         if f.entry in HOOKS: pro += f'  guest_hook(c, {f.entry:#x}u);\n'
-        if f.entry in self.probes: pro = f'  probe_hit({f.entry:#x}u);\n' + pro
+        if f.entry in self.probes: pro = f'  probe_hit(c, {f.entry:#x}u);\n' + pro
         return (f'void f_{f.entry:x}(Cpu *c) {{ /* {f.name} */\n  {decl}\n{pro}' + '\n'.join(body) + '\n}\n')
 
     def emit(self, outdir, per_file=400):

@@ -34,7 +34,7 @@ public class PsoActivity extends NativeActivity {
             @Override public WindowInsets onApplyWindowInsets(View v, WindowInsets in) {
                 int ime = in.getInsets(WindowInsets.Type.ime()).bottom;
                 nativeImeHeight(ime);
-                if (ime == 0) shown = false;
+                if (ime == 0 && shown) { shown = false; sink.editing = false; sink.clearFocus(); sink.setFocusable(false); sink.setFocusableInTouchMode(false); }
                 return v.onApplyWindowInsets(in);
             }
         });
@@ -45,10 +45,20 @@ public class PsoActivity extends NativeActivity {
         runOnUiThread(new Runnable() {
             @Override public void run() {
                 InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-                if (!show) { imm.hideSoftInputFromWindow(sink.getWindowToken(), 0); shown = false; }
-                else { sink.requestFocus(); imm.restartInput(sink); imm.showSoftInput(sink, InputMethodManager.SHOW_FORCED); shown = true; }
+                if (!show) hide(imm); else open(imm);
             }
         });
+    }
+    // The text view takes focus (and calls itself an editor) only while the keyboard should be up;
+    // otherwise Android re-shows the keyboard on its own whenever the window regains focus.
+    private void open(InputMethodManager imm) {
+        sink.editing = true; sink.setFocusable(true); sink.setFocusableInTouchMode(true); sink.requestFocus();
+        imm.restartInput(sink); imm.showSoftInput(sink, InputMethodManager.SHOW_FORCED); shown = true;
+    }
+    private void hide(InputMethodManager imm) {
+        imm.hideSoftInputFromWindow(sink.getWindowToken(), 0);
+        sink.editing = false; sink.clearFocus(); sink.setFocusable(false); sink.setFocusableInTouchMode(false);
+        imm.restartInput(sink); shown = false;
     }
 
     // called from native code (any thread)
@@ -56,15 +66,15 @@ public class PsoActivity extends NativeActivity {
         runOnUiThread(new Runnable() {
             @Override public void run() {
                 InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-                if (shown) { imm.hideSoftInputFromWindow(sink.getWindowToken(), 0); shown = false; }
-                else { sink.requestFocus(); imm.restartInput(sink); imm.showSoftInput(sink, InputMethodManager.SHOW_FORCED); shown = true; }
+                if (shown) hide(imm); else open(imm);
             }
         });
     }
 
     static class TextSink extends View {
-        TextSink(Context c) { super(c); setFocusable(true); setFocusableInTouchMode(true); }
-        @Override public boolean onCheckIsTextEditor() { return true; }
+        boolean editing;
+        TextSink(Context c) { super(c); setFocusable(false); }
+        @Override public boolean onCheckIsTextEditor() { return editing; }
         @Override public InputConnection onCreateInputConnection(EditorInfo o) {
             o.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
             o.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_ACTION_DONE;

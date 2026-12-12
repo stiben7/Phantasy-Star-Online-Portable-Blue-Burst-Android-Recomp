@@ -11,9 +11,13 @@ Install and add game files (your own PSO BB install, with the patched exe from
 
 Log: `adb logcat -s psobb` or `files/log.txt`.
 
-Controls (defaults; override with `files/game/keymap.txt`, lines `<android keycode> <DIK hex> <VK hex>`):
-A = Enter, B = Escape, X/Y/R1 = Z/X/C (action palette), L1 = Ctrl, R2 = Shift, L2 = Space,
-Start = Enter, Select/Back = Escape, d-pad / left stick = arrow keys, touch = mouse.
+Controls: the controller is a DirectInput gamepad to the game (what x360ce-style wrappers do on
+PC), so movement is analog and the game's own pad settings apply. It reports X/Y = left stick,
+Rx/Ry = right stick, Z = triggers, a POV hat = d-pad, and buttons 0-11 = A B X Y L1 R1 Select
+Start L3 R3 L2 R2 (L3 is kept for the soft keyboard). `PSO_PAD=0` turns this off; the pad then
+types keys instead (A = Enter, B = Escape, X/Y/R1 = Z/X/C, L1 = Ctrl, R2 = Shift, L2 = Space,
+d-pad / stick = arrows; override with `files/game/keymap.txt`, lines
+`<android keycode> <DIK hex> <VK hex>`). Touch = mouse.
 
 ## Server
 
@@ -26,7 +30,8 @@ The game connects to `localhost`. Two ways to reach newserv on the PC:
 ## Typing
 
 The soft keyboard opens by itself while a game text field is being edited (select the field and press A)
-and closes when the field is confirmed (keyboard's done key / Enter) or left. The picture moves above the
+and closes when the field is confirmed (keyboard's done key / Enter) or left. The lobby chat bar does
+not open it (it is always live): open the keyboard for chat with L3 or a two-finger tap. The picture moves above the
 keyboard while it is open. Left-stick click (L3) or a two-finger tap toggles it by hand;
 `PSO_AUTO_KEYBOARD=0` turns the automatic behaviour off. Hardware keyboards work too.
 

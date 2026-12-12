@@ -1,10 +1,13 @@
-// DirectInput 8: keyboard and mouse devices fed from host-side state (set by the platform layer).
-// No game controllers are enumerated yet.
+// DirectInput 8: keyboard, mouse and one gamepad, fed from host-side state (set by the platform
+// layer). The gamepad looks like a standard HID pad: X/Y left stick, Rx/Ry right stick, Z triggers,
+// one POV hat (d-pad), 12 buttons (A B X Y L1 R1 Select Start L3 R3 L2 R2).
 #include <time.h>
 #include "com.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
+#include "imports.h"
 
 uint8_t di_keys[256];                         // DIK_* scan codes, 0x80 = down
 uint8_t di_keys_latch[256];                   // pressed since the last poll (a tap shorter than a frame)
@@ -15,8 +18,21 @@ uint8_t di_mouse_buttons[8];
 #define DI_OK 0u
 #define DIERR_NOTFOUND 0x80070002u
 #define RET(v) do { W32(EAX, (v)); return; } while (0)
-enum { DEV_KEYBOARD = 1, DEV_MOUSE = 2 };
-typedef struct { int kind, refs, acquired; } DiDevice;
+enum { DEV_KEYBOARD = 1, DEV_MOUSE = 2, DEV_PAD = 3 };
+// gamepad state from the platform layer: axes -1..1 (lx, ly, z, rx, ry, rz), buttons, POV in
+// hundredths of a degree (-1 = centred)
+float di_pad_axis[6];
+uint32_t di_pad_buttons, di_pad_latch;   // latch: pressed since the last poll (taps shorter than a frame)
+int di_pad_pov_latch = -1;
+int di_pad_pov = -1, di_pad_present, di_pad_acquired;
+enum { PAD_AXES = 6, PAD_BUTTONS = 12 };
+#define PAD_GUID1 0x50534F42u   // 'PSOB': instance / product GUID Data1 of the gamepad
+typedef struct { uint32_t ofs; int kind, index; } PadObj;   // kind 1 axis, 2 button, 3 pov
+typedef struct {
+    int kind, refs, acquired;
+    uint32_t data_size; int nobj; PadObj obj[64];
+    int32_t rmin[PAD_AXES], rmax[PAD_AXES]; uint32_t dead[PAD_AXES];
+} DiDevice;
 
 static void qi(Cpu *c) { if (ARG(2)) ST32(ARG(2), 0); RET(E_NOINTERFACE); }
 static void ok(Cpu *c) { RET(DI_OK); }
@@ -28,16 +44,123 @@ static void dev_GetCapabilities(Cpu *c) {
     uint32_t sz = LD32(p);
     memset(G + p + 4, 0, sz > 4 ? sz - 4 : 0);
     ST32(p + 4, 1);                                       // DIDC_ATTACHED
-    ST32(p + 8, d->kind == DEV_KEYBOARD ? 0x13 : 0x12);   // DI8DEVTYPE_KEYBOARD / MOUSE
-    ST32(p + 12, d->kind == DEV_MOUSE ? 3 : 0);           // axes
-    ST32(p + 16, d->kind == DEV_MOUSE ? 3 : 128);         // buttons
+    ST32(p + 8, d->kind == DEV_KEYBOARD ? 0x13 : d->kind == DEV_MOUSE ? 0x12 : 0x10215);   // KEYBOARD / MOUSE / HID GAMEPAD
+    ST32(p + 12, d->kind == DEV_MOUSE ? 3 : d->kind == DEV_PAD ? PAD_AXES : 0);            // axes
+    ST32(p + 16, d->kind == DEV_MOUSE ? 3 : d->kind == DEV_PAD ? PAD_BUTTONS : 128);       // buttons
+    if (sz >= 24) ST32(p + 20, d->kind == DEV_PAD ? 1 : 0);                                // POVs
     RET(DI_OK);
 }
-static void dev_Acquire(Cpu *c) { DiDevice *d = com_host(ARG(0)); d->acquired = 1; RET(DI_OK); }
+static void dev_Acquire(Cpu *c) {
+    DiDevice *d = com_host(ARG(0)); d->acquired = 1;
+    if (d->kind == DEV_PAD && !di_pad_acquired) { di_pad_acquired = 1; fprintf(stderr, "[dinput] gamepad acquired\n"); }
+    RET(DI_OK);
+}
 static void dev_Unacquire(Cpu *c) { DiDevice *d = com_host(ARG(0)); d->acquired = 0; RET(DI_OK); }
+
+// ---- gamepad ------------------------------------------------------------------------------------
+// axis GUID Data1 values (A36D02xx-...): X E0, Y E1, Z E2, Rz E3, Slider E4, Rx F4, Ry F5;
+// Button A36D02F0, POV A36D02F2.
+static int axis_of_guid(uint32_t g) {
+    switch (g) {
+    case 0xA36D02E0u: return 0; case 0xA36D02E1u: return 1; case 0xA36D02E2u: return 2;
+    case 0xA36D02F4u: return 3; case 0xA36D02F5u: return 4; case 0xA36D02E3u: return 5;
+    default: return -1;
+    }
+}
+static void pad_SetDataFormat(DiDevice *d, uint32_t f) {   // DIDATAFORMAT {dwSize, dwObjSize, dwFlags, dwDataSize, dwNumObjs, rgodf}
+    d->data_size = LD32(f + 12);
+    uint32_t n = LD32(f + 16), objs = LD32(f + 20), osz = LD32(f + 4) ? LD32(f + 4) : 16;
+    int next_axis = 0, next_button = 0, next_pov = 0;
+    d->nobj = 0;
+    for (uint32_t i = 0; i < n && d->nobj < 64; i++) {
+        uint32_t o = objs + i * osz, pg = LD32(o), ofs = LD32(o + 4), type = LD32(o + 8);
+        uint32_t g = pg ? LD32(pg) : 0, inst = (type >> 8) & 0xFFFF, aspect = LD32(o + 12) & 0xF00;
+        if (aspect && aspect != 0x100) continue;   // velocity / acceleration / force axes stay 0
+        int any = inst == 0xFFFF;
+        PadObj *po = &d->obj[d->nobj];
+        po->ofs = ofs; po->kind = 0;
+        if ((type & 3) || axis_of_guid(g) >= 0) {   // DIDFT_AXIS
+            int a = axis_of_guid(g);
+            if (a < 0) a = any ? next_axis : (int)inst;
+            if (a < PAD_AXES) { po->kind = 1; po->index = a; next_axis = a + 1; }
+        } else if ((type & 0x0C) || g == 0xA36D02F0u) {   // DIDFT_BUTTON
+            int b = any ? next_button : (int)inst;
+            if (b < PAD_BUTTONS) { po->kind = 2; po->index = b; next_button = b + 1; }
+        } else if ((type & 0x10) || g == 0xA36D02F2u) {   // DIDFT_POV
+            int v = any ? next_pov : (int)inst;
+            if (v < 1) { po->kind = 3; po->index = v; next_pov = v + 1; }
+        }
+        if (po->kind) d->nobj++;
+    }
+    fprintf(stderr, "[dinput] gamepad data format: %u bytes, %u objects (%d mapped)\n", d->data_size, n, d->nobj);
+}
+static int32_t pad_axis_value(DiDevice *d, int a) {
+    float v = di_pad_axis[a];
+    if (fabsf(v) * 10000.0f < (float)d->dead[a]) v = 0;
+    if (v < -1) v = -1;
+    if (v > 1) v = 1;
+    return d->rmin[a] + (int32_t)lroundf((v + 1) * 0.5f * (float)(d->rmax[a] - d->rmin[a]));
+}
+static void pad_state(DiDevice *d, uint32_t p, uint32_t n) {
+    memset(G + p, 0, n);
+    for (int i = 0; i < d->nobj; i++) {
+        PadObj *o = &d->obj[i];
+        if (o->kind == 1 && o->ofs + 4 <= n) ST32(p + o->ofs, (uint32_t)pad_axis_value(d, o->index));
+        else if (o->kind == 2 && o->ofs < n) ST8(p + o->ofs, ((di_pad_buttons | di_pad_latch) >> o->index) & 1 ? 0x80 : 0);
+        else if (o->kind == 3 && o->ofs + 4 <= n) ST32(p + o->ofs, (uint32_t)(di_pad_pov >= 0 ? di_pad_pov : di_pad_pov_latch));
+    }
+    di_pad_latch = 0; di_pad_pov_latch = -1;
+}
+static void pad_SetProperty(DiDevice *d, uint32_t guid, uint32_t hdr) {   // DIPROPHEADER {dwSize, dwHeaderSize, dwObj, dwHow}
+    uint32_t obj = LD32(hdr + 8), how = LD32(hdr + 12);
+    int which = -1;   // -1: every axis
+    if (how == 1) for (int i = 0; i < d->nobj; i++) if (d->obj[i].ofs == obj && d->obj[i].kind == 1) which = d->obj[i].index;   // DIPH_BYOFFSET
+    for (int a = 0; a < PAD_AXES; a++) {
+        if (which >= 0 && a != which) continue;
+        if (guid == 4) { d->rmin[a] = (int32_t)LD32(hdr + 16); d->rmax[a] = (int32_t)LD32(hdr + 20); }   // DIPROP_RANGE
+        else if (guid == 5) d->dead[a] = LD32(hdr + 16);                                              // DIPROP_DEADZONE
+    }
+}
+static uint32_t pad_instance_buf;
+static uint32_t pad_instance(void) {   // DIDEVICEINSTANCEA (580 bytes)
+    if (!pad_instance_buf) pad_instance_buf = guest_alloc(0x244);
+    uint32_t p = pad_instance_buf;
+    memset(G + p, 0, 0x244);
+    ST32(p, 0x244);
+    ST32(p + 4, PAD_GUID1); ST32(p + 20, PAD_GUID1 + 1);   // guidInstance, guidProduct
+    ST32(p + 36, 0x10215);                                  // DI8DEVTYPE_GAMEPAD | standard | HID
+    strcpy((char *)G + p + 40, "Gamepad"); strcpy((char *)G + p + 300, "Gamepad");
+    ST16(p + 576, 1); ST16(p + 578, 5);                      // HID usage page 1 (generic desktop), usage 5 (game pad)
+    return p;
+}
+static void pad_EnumObjects(Cpu *c, DiDevice *d, uint32_t cb, uint32_t ref) {   // DIDEVICEOBJECTINSTANCEA (316 bytes)
+    static const uint32_t axis_guid[PAD_AXES] = {0xA36D02E0u, 0xA36D02E1u, 0xA36D02E2u, 0xA36D02F4u, 0xA36D02F5u, 0xA36D02E3u};
+    static const char *axis_name[PAD_AXES] = {"X Axis", "Y Axis", "Z Axis", "X Rotation", "Y Rotation", "Z Rotation"};
+    uint32_t p = guest_alloc(0x13C);
+    for (int i = 0; i < PAD_AXES + PAD_BUTTONS + 1; i++) {
+        memset(G + p, 0, 0x13C);
+        ST32(p, 0x13C);
+        uint32_t g, ofs, type; char name[32];
+        if (i < PAD_AXES) { g = axis_guid[i]; ofs = 4u * (uint32_t)i; type = 0x02u | (uint32_t)i << 8; snprintf(name, sizeof name, "%s", axis_name[i]); }
+        else if (i < PAD_AXES + PAD_BUTTONS) { int b = i - PAD_AXES; g = 0xA36D02F0u; ofs = 48u + (uint32_t)b; type = 0x04u | (uint32_t)b << 8; snprintf(name, sizeof name, "Button %d", b); }
+        else { g = 0xA36D02F2u; ofs = 32; type = 0x10u; snprintf(name, sizeof name, "Hat Switch"); }
+        static const uint8_t tail[8] = {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00};   // GUID_XAxis etc.: A36D02xx-C9F3-11CF-BFC7-444553540000
+        ST32(p + 4, g); ST16(p + 8, 0xC9F3); ST16(p + 10, 0x11CF); memcpy(G + p + 12, tail, 8);
+        ST32(p + 20, ofs); ST32(p + 24, type);
+        strcpy((char *)G + p + 32, name);
+        uint32_t args[2] = {p, ref};
+        if (!call_guest_fn(c, cb, R32(ESP) - 64, 2, args)) break;   // DIENUM_STOP
+    }
+    guest_free(p);
+}
 static void dev_GetDeviceState(Cpu *c) {
     DiDevice *d = com_host(ARG(0)); uint32_t n = ARG(1), p = ARG(2);
+    { static unsigned k; if (getenv("DI_TRACE") && (k++ % 300) == 0) fprintf(stderr, "[dinput] GetDeviceState %s %u bytes (call %u)\n", d->kind == DEV_KEYBOARD ? "keyboard" : "mouse", n, k); }
     memset(G + p, 0, n);
+    if (d->kind == DEV_PAD) {
+        if (!di_pad_acquired) { di_pad_acquired = 1; fprintf(stderr, "[dinput] gamepad in use (polled)\n"); }
+        pad_state(d, p, n); RET(DI_OK);
+    }
     if (d->kind == DEV_KEYBOARD) {
         struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
         uint64_t now = (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
@@ -53,16 +176,31 @@ static void dev_GetDeviceState(Cpu *c) {
     }
     RET(DI_OK);
 }
-static void dev_GetDeviceData(Cpu *c) { if (ARG(3)) ST32(ARG(3), 0); RET(DI_OK); }   // no buffered events yet
-static void dev_GetProperty(Cpu *c) { RET(DIERR_NOTFOUND); }
-static void dev_GetDeviceInfo(Cpu *c) { RET(DI_OK); }
+static void dev_GetDeviceData(Cpu *c) {
+    static int n; DiDevice *d = com_host(ARG(0));
+    if (n < 5 && getenv("DI_TRACE")) { n++; fprintf(stderr, "[dinput] GetDeviceData %s cb %u count %u flags %x\n", d->kind == DEV_KEYBOARD ? "keyboard" : "mouse", ARG(1), ARG(3) ? LD32(ARG(3)) : 0, ARG(4)); }
+    if (ARG(3)) ST32(ARG(3), 0); RET(DI_OK);
+}
+static void dev_GetProperty(Cpu *c) {
+    DiDevice *d = com_host(ARG(0)); uint32_t g = ARG(1), h = ARG(2);
+    if (d->kind == DEV_PAD && g == 4) { ST32(h + 16, (uint32_t)d->rmin[0]); ST32(h + 20, (uint32_t)d->rmax[0]); RET(DI_OK); }
+    RET(DIERR_NOTFOUND);
+}
+static void dev_SetProperty(Cpu *c) { DiDevice *d = com_host(ARG(0)); if (d->kind == DEV_PAD && ARG(1) < 0x10000) pad_SetProperty(d, ARG(1), ARG(2)); RET(DI_OK); }
+static void dev_SetDataFormat(Cpu *c) { DiDevice *d = com_host(ARG(0)); if (d->kind == DEV_PAD) pad_SetDataFormat(d, ARG(1)); RET(DI_OK); }
+static void dev_EnumObjects(Cpu *c) { DiDevice *d = com_host(ARG(0)); if (d->kind == DEV_PAD) pad_EnumObjects(c, d, ARG(1), ARG(2)); RET(DI_OK); }
+static void dev_GetDeviceInfo(Cpu *c) {
+    DiDevice *d = com_host(ARG(0));
+    if (d->kind == DEV_PAD) { uint32_t sz = LD32(ARG(1)); memcpy(G + ARG(1) + 4, G + pad_instance() + 4, sz > 4 && sz <= 0x244 ? sz - 4 : 0); }
+    RET(DI_OK);
+}
 
 #define M(n, a, f) {#n, a, f}
 static const ComMethod device_m[] = {
     M(QueryInterface, 3, qi), M(AddRef, 1, addref), M(Release, 1, release), M(GetCapabilities, 2, dev_GetCapabilities),
-    M(EnumObjects, 4, ok), M(GetProperty, 3, dev_GetProperty), M(SetProperty, 3, ok), M(Acquire, 1, dev_Acquire),
+    M(EnumObjects, 4, dev_EnumObjects), M(GetProperty, 3, dev_GetProperty), M(SetProperty, 3, dev_SetProperty), M(Acquire, 1, dev_Acquire),
     M(Unacquire, 1, dev_Unacquire), M(GetDeviceState, 3, dev_GetDeviceState), M(GetDeviceData, 5, dev_GetDeviceData),
-    M(SetDataFormat, 2, ok), M(SetEventNotification, 2, ok), M(SetCooperativeLevel, 3, ok), M(GetObjectInfo, 4, NULL),
+    M(SetDataFormat, 2, dev_SetDataFormat), M(SetEventNotification, 2, ok), M(SetCooperativeLevel, 3, ok), M(GetObjectInfo, 4, NULL),
     M(GetDeviceInfo, 2, dev_GetDeviceInfo), M(RunControlPanel, 3, ok), M(Initialize, 4, ok), M(CreateEffect, 5, NULL),
     M(EnumEffects, 4, ok), M(GetEffectInfo, 3, NULL), M(GetForceFeedbackState, 2, NULL), M(SendForceFeedbackCommand, 2, ok),
     M(EnumCreatedEffectObjects, 4, ok), M(Escape, 2, NULL), M(Poll, 1, ok), M(SendDeviceData, 5, ok),
@@ -73,15 +211,24 @@ static ComClass cls_device = {"DINPUT8!IDirectInputDevice8A", 32, device_m, 0};
 
 static void di_CreateDevice(Cpu *c) {   // (rguid, lplpDevice, pUnkOuter)
     uint32_t g = LD32(ARG(1));
-    int kind = g == 0x6F1D2B61u ? DEV_KEYBOARD : g == 0x6F1D2B60u ? DEV_MOUSE : 0;
+    int kind = g == 0x6F1D2B61u ? DEV_KEYBOARD : g == 0x6F1D2B60u ? DEV_MOUSE : g == PAD_GUID1 || g == PAD_GUID1 + 1 ? DEV_PAD : 0;
     if (!kind) { fprintf(stderr, "[dinput] CreateDevice for unknown GUID %08x\n", g); ST32(ARG(2), 0); RET(DIERR_NOTFOUND); }
     DiDevice *d = calloc(1, sizeof *d);
     d->kind = kind; d->refs = 1;
-    fprintf(stderr, "[dinput] CreateDevice %s\n", kind == DEV_KEYBOARD ? "keyboard" : "mouse");
+    for (int a = 0; a < PAD_AXES; a++) d->rmax[a] = 65535;
+    fprintf(stderr, "[dinput] CreateDevice %s\n", kind == DEV_KEYBOARD ? "keyboard" : kind == DEV_MOUSE ? "mouse" : "gamepad");
     ST32(ARG(2), com_new(&cls_device, d));
     RET(DI_OK);
 }
-static void di_EnumDevices(Cpu *c) { RET(DI_OK); }   // no game controllers yet
+static void di_EnumDevices(Cpu *c) {   // (dwDevType, callback, pvRef, dwFlags)
+    uint32_t type = ARG(1) & 0xFF;
+    fprintf(stderr, "[dinput] EnumDevices type %u flags %x: %s\n", ARG(1), ARG(4), di_pad_present ? "gamepad" : "no gamepad");
+    if (di_pad_present && (type == 0 || type == 4 || type == 0x14 || type == 0x15)) {   // ALL / GAMECTRL / JOYSTICK / GAMEPAD
+        uint32_t args[2] = {pad_instance(), ARG(3)};
+        call_guest_fn(c, ARG(2), R32(ESP) - 64, 2, args);
+    }
+    RET(DI_OK);
+}
 
 static const ComMethod di_m[] = {
     M(QueryInterface, 3, qi), M(AddRef, 1, addref), M(Release, 1, release), M(CreateDevice, 4, di_CreateDevice),

@@ -186,7 +186,21 @@ static void ret1(Cpu *c) { W32(EAX, 1); }
 void (*text_input_hook)(int active);
 static unsigned frame_no, field_frame;
 static int field_seen, text_active;
-void probe_hit(uint32_t fn) { (void)fn; field_frame = frame_no; field_seen = 1; }
+// The lobby/game chat bar (created from 0x7135DE) is a text field that is live whenever chat is
+// possible; it does not open the keyboard by itself. Fields are told apart by their object (ECX).
+static uint32_t chat_obj[8];
+static int is_chat(uint32_t o) { for (int i = 0; i < 8; i++) if (chat_obj[i] == o) return 1; return 0; }
+void probe_hit(Cpu *c, uint32_t fn) {
+    uint32_t obj = R32(ECX);
+    if (fn == 0x72EBFC) {   // a field is created
+        uint32_t caller = LD32(R32(ESP));
+        for (int i = 0; i < 8; i++) if (chat_obj[i] == obj) chat_obj[i] = 0;
+        if (caller == 0x7135DE) { for (int i = 0; i < 8; i++) if (!chat_obj[i]) { chat_obj[i] = obj; break; } }
+        if (getenv("DI_TRACE")) fprintf(stderr, "[ime] text field %08x created by %08x%s\n", obj, caller, caller == 0x7135DE ? " (chat)" : "");
+        return;
+    }
+    if (fn == 0x72F4A8 && !is_chat(obj)) { field_frame = frame_no; field_seen = 1; }   // the field being edited handles input
+}
 void imp_ImmGetContext(Cpu *c) { W32(EAX, 0); }
 static void text_input_frame(void) {
     frame_no++;

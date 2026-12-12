@@ -183,6 +183,37 @@ static void pointer(float x, float y, int button, int down) {
     input_pointer(cx, cy, button, down);
 }
 
+// ---- gamepad -> DirectInput gamepad (once the game has acquired it; keys before that) -------------
+extern float di_pad_axis[6];
+extern uint32_t di_pad_buttons, di_pad_latch;
+extern int di_pad_pov_latch, di_pad_pov, di_pad_present, di_pad_acquired;
+static int pad_hat_x, pad_hat_y, pad_dpad[4];   // dpad as keys: up down left right
+static void pad_pov(void) {
+    int x = pad_hat_x + (pad_dpad[3] - pad_dpad[2]), y = pad_hat_y + (pad_dpad[1] - pad_dpad[0]);
+    if (x > 1) x = 1;
+    if (x < -1) x = -1;
+    if (y > 1) y = 1;
+    if (y < -1) y = -1;
+    static const int ang[3][3] = {{31500, 0, 4500}, {27000, -1, 9000}, {22500, 18000, 13500}};   // [y+1][x+1]
+    di_pad_pov = ang[y + 1][x + 1];
+}
+static int pad_button_of(int ak) {
+    switch (ak) {
+    case AKEYCODE_BUTTON_A: return 0; case AKEYCODE_BUTTON_B: return 1; case AKEYCODE_BUTTON_X: return 2;
+    case AKEYCODE_BUTTON_Y: return 3; case AKEYCODE_BUTTON_L1: return 4; case AKEYCODE_BUTTON_R1: return 5;
+    case AKEYCODE_BUTTON_SELECT: case AKEYCODE_BACK: return 6; case AKEYCODE_BUTTON_START: return 7;
+    case AKEYCODE_BUTTON_THUMBR: return 9; case AKEYCODE_BUTTON_L2: return 10; case AKEYCODE_BUTTON_R2: return 11;
+    default: return -1;
+    }
+}
+static int pad_key(int ak, int down) {   // a gamepad key event: 1 if it went to the DirectInput pad
+    int b = pad_button_of(ak), d = ak == AKEYCODE_DPAD_UP ? 0 : ak == AKEYCODE_DPAD_DOWN ? 1 : ak == AKEYCODE_DPAD_LEFT ? 2 : ak == AKEYCODE_DPAD_RIGHT ? 3 : -1;
+    if (b >= 0) { if (down) { di_pad_buttons |= 1u << b; di_pad_latch |= 1u << b; } else di_pad_buttons &= ~(1u << b); }
+    if (d >= 0) { pad_dpad[d] = down; pad_pov(); if (down) di_pad_pov_latch = di_pad_pov; }
+    if (input_trace && (b >= 0 || d >= 0)) fprintf(stderr, "[input] pad %s %s\n", b >= 0 ? "button" : "dpad", down ? "down" : "up");
+    return (b >= 0 || d >= 0) && di_pad_acquired;
+}
+
 static int32_t on_input(struct android_app *app, AInputEvent *e) {
     int type = AInputEvent_getType(e), src = AInputEvent_getSource(e);
     if (type == AINPUT_EVENT_TYPE_KEY) {
@@ -193,7 +224,9 @@ static int32_t on_input(struct android_app *app, AInputEvent *e) {
         if (ak == AKEYCODE_VOLUME_UP || ak == AKEYCODE_VOLUME_DOWN) return 0;
         if (ak == AKEYCODE_BUTTON_THUMBL) { if (a == AKEY_EVENT_ACTION_DOWN) toggle_keyboard(); return 1; }
         int down = a == AKEY_EVENT_ACTION_DOWN, ch = 0;
-        if (down && (src & AINPUT_SOURCE_GAMEPAD) != AINPUT_SOURCE_GAMEPAD) ch = key_char(AInputEvent_getDeviceId(e), ak, AKeyEvent_getMetaState(e));
+        int is_pad = (src & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD || (src & AINPUT_SOURCE_DPAD) == AINPUT_SOURCE_DPAD;
+        if (is_pad && pad_key(ak, down)) return 1;
+        if (down && !is_pad) ch = key_char(AInputEvent_getDeviceId(e), ak, AKeyEvent_getMetaState(e));
         key_full(ak, down, ch);
         return 1;
     }
@@ -201,9 +234,15 @@ static int32_t on_input(struct android_app *app, AInputEvent *e) {
     if ((src & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK) {
         float x = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_X, 0), y = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_Y, 0);
         float hx = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_HAT_X, 0), hy = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_HAT_Y, 0);
-        axis_keys(x + hx, y + hy);
         float lt = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_LTRIGGER, 0) + AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_BRAKE, 0);
         float rt = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_RTRIGGER, 0) + AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_GAS, 0);
+        di_pad_axis[0] = x; di_pad_axis[1] = y; di_pad_axis[2] = lt - rt;
+        di_pad_axis[3] = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_Z, 0); di_pad_axis[4] = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_RZ, 0);
+        pad_hat_x = hx > 0.5f ? 1 : hx < -0.5f ? -1 : 0; pad_hat_y = hy > 0.5f ? 1 : hy < -0.5f ? -1 : 0; pad_pov();
+        if (lt > 0.5f) di_pad_buttons |= 1u << 10; else di_pad_buttons &= ~(1u << 10);
+        if (rt > 0.5f) di_pad_buttons |= 1u << 11; else di_pad_buttons &= ~(1u << 11);
+        if (di_pad_acquired) return 1;
+        axis_keys(x + hx, y + hy);
         trigger(0, lt, AKEYCODE_BUTTON_L2); trigger(1, rt, AKEYCODE_BUTTON_R2);
         return 1;
     }
@@ -280,6 +319,7 @@ void android_main(struct android_app *app) {
         fclose(ef);
     }
     input_trace = getenv("INPUT_TRACE") != NULL;
+    { const char *pp = getenv("PSO_PAD"); di_pad_present = !pp || atoi(pp) != 0; }   // PSO_PAD=0: gamepad drives the keyboard instead
     { extern void (*text_input_hook)(int); const char *k = getenv("PSO_AUTO_KEYBOARD"); if (!k || atoi(k)) text_input_hook = text_input; }
     default_keymap();
     load_keymap(game_dir);

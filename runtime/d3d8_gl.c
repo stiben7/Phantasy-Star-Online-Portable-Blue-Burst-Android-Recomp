@@ -1214,6 +1214,13 @@ static void lerp_mat(float *o, const float *a, const float *b, float t) {   // a
         if (lo > 1e-6f) { float k = (la + (lb - la) * t) / lo; o[r*4] *= k; o[r*4+1] *= k; o[r*4+2] *= k; }
     }
 }
+// The last column (projective part) must not change for a blend to make sense. It is compared with
+// a tolerance: the game's animation maths leaves rounding noise there from tick to tick (exact
+// comparison stopped the player character's animated parts from blending: they moved at 30 Hz).
+static int w_same(const float *a, const float *b) {
+    for (int i = 3; i < 16; i += 4) if (!(fabsf(a[i] - b[i]) <= 1e-3f * (1.0f + fabsf(b[i])))) return 0;
+    return 1;
+}
 static int mat_close(const float *a, const float *b, float move) {   // small enough a change to blend?
     if (!memcmp(a, b, 64)) return 0;   // nothing to do
     for (int r = 0; r < 3; r++) {
@@ -1224,7 +1231,7 @@ static int mat_close(const float *a, const float *b, float move) {   // small en
         if (dot < 0.5f || fabsf(la - lb) > 0.5f * la) return 0;   // turned more than 60 degrees, or rescaled: a cut
     }
     float dx = a[12] - b[12], dy = a[13] - b[13], dz = a[14] - b[14];
-    return dx*dx + dy*dy + dz*dz < move * move && a[3] == b[3] && a[7] == b[7] && a[11] == b[11] && a[15] == b[15];
+    return dx*dx + dy*dy + dz*dz < move * move && w_same(a, b);
 }
 // View matrices: blend where the camera is and which way it faces, not the raw numbers (the
 // translation row is the world origin seen from the camera, which swings a long way when it turns).
@@ -1240,7 +1247,7 @@ static int view_close(const float *a, const float *b) {
         float dot = a[col] * b[col] + a[4 + col] * b[4 + col] + a[8 + col] * b[8 + col];
         if (dot < 0.5f) return 0;
     }
-    return a[3] == b[3] && a[7] == b[7] && a[11] == b[11] && a[15] == b[15];
+    return w_same(a, b);
 }
 static void lerp_view(float *o, const float *a, const float *b, float t) {
     float ea[3], eb[3], e[3]; view_eye(a, ea); view_eye(b, eb);

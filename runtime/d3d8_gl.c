@@ -38,6 +38,47 @@ static int win_gen, win_gen_seen;
 int gl_view[4];          // where the back buffer lands on the window: x, y (top-left origin), w, h
 int gl_bb_w = 640, gl_bb_h = 480;
 
+// ---- screen scaling -----------------------------------------------------------------------------
+// The game sees a bb_w x bb_h back buffer; its storage is scr_w x scr_h (native resolution). On the
+// back buffer, virtual rects map to the centred 4:3 area (uniform scale scr_s, x offset scr_ox); the
+// full-screen viewport maps to the whole surface, and u_xs narrows clip x there: Hor+ for 3D, centred
+// 2D, except 2D quads that span the full virtual width, which stretch to the edges.
+int gl_target_w, gl_target_h;
+int gl_ime_h;                    // soft keyboard height: the picture moves above it   // set by the platform layer (window size); 0 = no scaling
+static int scr_w, scr_h, vir_w, vir_h, cur_stretch;
+static float scr_s = 1, scr_ox;
+static Surface *scr_bb;
+static int is_screen(Device *d, Surface *s) {
+    if (!s || !scr_bb || (scr_w == vir_w && scr_h == vir_h)) return 0;
+    if (s == d->backbuffer) return 1;
+    return s->own && !s->parent && s->width == vir_w && s->height == vir_h && (s->usage & 2);   // D3DUSAGE_DEPTHSTENCIL
+}
+static int on_screen(Device *d) { return d->rt == d->backbuffer && is_screen(d, d->rt); }
+static void map_rect(Device *d, int *x, int *y, int *w, int *h, int *full) {
+    *full = *x == 0 && *y == 0 && *w == vir_w && *h == vir_h;
+    if (!on_screen(d)) return;
+    if (*full) { *w = scr_w; *h = scr_h; return; }
+    int x0 = (int)lroundf(scr_ox + (float)*x * scr_s), y0 = (int)lroundf((float)*y * scr_s);
+    int x1 = (int)lroundf(scr_ox + (float)(*x + *w) * scr_s), y1 = (int)lroundf((float)(*y + *h) * scr_s);
+    *x = x0; *y = y0; *w = x1 - x0; *h = y1 - y0;
+}
+static void screen_setup(Device *d) {
+    vir_w = d->bb_w; vir_h = d->bb_h;
+    int tw = gl_target_w, th = gl_target_h;
+    const char *res = getenv("PSO_RES");
+    if (res) sscanf(res, "%dx%d", &tw, &th);
+    if (tw <= 0 || th <= 0) { tw = vir_w; th = vir_h; }
+    const char *asp = getenv("PSO_ASPECT");
+    if (asp && !strcmp(asp, "4:3")) tw = th * 4 / 3;
+    scr_w = tw; scr_h = th;
+    scr_s = (float)th / (float)vir_h;
+    scr_ox = ((float)tw - (float)vir_w * scr_s) / 2;
+    scr_bb = d->backbuffer;
+    fprintf(stderr, "[gl] screen %dx%d for a %dx%d game back buffer (scale %.3f, x offset %.1f)\n", scr_w, scr_h, vir_w, vir_h, scr_s, scr_ox);
+}
+static int surf_w_of(Device *d, Surface *s) { return is_screen(d, s) ? scr_w : s->width; }
+static int surf_h_of(Device *d, Surface *s) { return is_screen(d, s) ? scr_h : s->height; }
+
 void gl_set_window(void *w) {
     pthread_mutex_lock(&win_lock);
     android_window = w;
@@ -216,25 +257,25 @@ static unsigned color_tex(Device *d, Surface *s, int *level) {
     if (!r->gl) {
         glGenTextures(1, &r->gl);
         glBindTexture(GL_TEXTURE_2D, r->gl);
-        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, s->width, s->height);
+        r->gl_w = surf_w_of(d, s); r->gl_h = surf_h_of(d, s);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, r->gl_w, r->gl_h);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        r->gl_w = s->width; r->gl_h = s->height;
     }
     return r->gl;
 }
-static unsigned depth_rb(Surface *s) {
+static unsigned depth_rb(Device *d, Surface *s) {
     Resource *r = s->own ? s->own : s->parent;
     if (!r->gl_rb) {
         glGenRenderbuffers(1, &r->gl_rb);
         glBindRenderbuffer(GL_RENDERBUFFER, r->gl_rb);
-        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, s->width, s->height);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, surf_w_of(d, s), surf_h_of(d, s));
     }
     return r->gl_rb;
 }
 static void bind_target(Device *d) {
     int level;
-    unsigned color = color_tex(d, d->rt, &level), depth = d->ds ? depth_rb(d->ds) : 0;
+    unsigned color = color_tex(d, d->rt, &level), depth = d->ds ? depth_rb(d, d->ds) : 0;
     unsigned key = color ^ ((unsigned)level << 24);
     for (int i = 0; i < nfbos; i++)
         if (fbos[i].color == key && fbos[i].depth == depth) { glBindFramebuffer(GL_FRAMEBUFFER, fbos[i].fbo); return; }
@@ -251,6 +292,7 @@ static void bind_target(Device *d) {
 
 // ---- context ------------------------------------------------------------------------------------
 int gl_init(Device *d) {
+    screen_setup(d);
     const char *e = getenv("D3D_DUMP");
     dump_every = e ? atoi(e) : 0;
     if (getenv("D3D_DUMP_DIR")) dump_dir = getenv("D3D_DUMP_DIR");
@@ -290,6 +332,7 @@ typedef struct {
 typedef struct {
     ShaderKey key;
     unsigned prog;
+    int u_xs;
     int u_world, u_view, u_proj, u_texm, u_vp, u_mat, u_ambient, u_ldiff, u_lspec, u_lamb, u_lpos, u_ldir, u_latt, u_lspot,
         u_fog, u_fogcolor, u_tfactor, u_aref, u_psize, u_tex[8];
 } Program;
@@ -386,7 +429,7 @@ static void gen_shaders(const ShaderKey *k, Str *vs, Str *fs) {
     sp(vs, "uniform mat4 u_world[4]; uniform mat4 u_view; uniform mat4 u_proj; uniform mat4 u_texm[8];\n"
            "uniform vec4 u_vp; uniform vec4 u_mat[4]; uniform float u_psize; uniform vec4 u_ambient;\n"
            "uniform vec4 u_ldiff[8]; uniform vec4 u_lspec[8]; uniform vec4 u_lamb[8]; uniform vec3 u_lpos[8]; uniform vec3 u_ldir[8];\n"
-           "uniform vec4 u_latt[8]; uniform vec4 u_lspot[8]; uniform vec4 u_fog;\n"
+           "uniform vec4 u_latt[8]; uniform vec4 u_lspot[8]; uniform vec4 u_fog; uniform float u_xs;\n"
            "out vec4 v_diff; out vec4 v_spec; out float v_fog;\n");
     for (int s = 0; s < k->nstages; s++) sp(vs, "out vec4 v_tc%d;\n", s);
     sp(vs, "void main() {\n");
@@ -394,7 +437,7 @@ static void gen_shaders(const ShaderKey *k, Str *vs, Str *fs) {
     sp(vs, "  vec3 P = vec3(0.0); vec3 N = vec3(0.0);\n");
     if (k->rhw) {
         sp(vs, "  float w = a_pos.w > 0.0 ? 1.0 / a_pos.w : 1.0;\n"
-               "  vec2 ndc = (a_pos.xy - u_vp.xy) / u_vp.zw * 2.0 - 1.0;\n"
+               "  vec2 ndc = (a_pos.xy - u_vp.xy) / u_vp.zw * 2.0 - 1.0;\n  ndc.x *= u_xs;\n"
                "  gl_Position = vec4(ndc * w, (a_pos.z * 2.0 - 1.0) * w, w);\n"
                "  P = vec3(0.0, 0.0, w);\n");
     } else {
@@ -406,7 +449,7 @@ static void gen_shaders(const ShaderKey *k, Str *vs, Str *fs) {
             sp(vs, "  W += u_world[%d] * wl;\n", nm - 1);
         }
         sp(vs, "  vec4 vp4 = u_view * (W * vec4(a_pos.xyz, 1.0));\n  P = vp4.xyz;\n"
-               "  vec4 clip = u_proj * vp4;\n  gl_Position = vec4(clip.x, -clip.y, 2.0 * clip.z - clip.w, clip.w);\n");
+               "  vec4 clip = u_proj * vp4;\n  gl_Position = vec4(clip.x * u_xs, -clip.y, 2.0 * clip.z - clip.w, clip.w);\n");
         if (fvf & FVF_NORMAL) sp(vs, "  N = mat3(u_view * W) * a_normal;\n%s", k->normalize ? "  N = normalize(N);\n" : "");
     }
     if (k->lighting && !k->rhw) {
@@ -521,7 +564,7 @@ static Program *get_program(const ShaderKey *k) {
     free(vs.s); free(fs.s);
 #define U(n) p->n = glGetUniformLocation(p->prog, #n)
     U(u_world); U(u_view); U(u_proj); U(u_texm); U(u_vp); U(u_mat); U(u_ambient); U(u_ldiff); U(u_lspec); U(u_lamb);
-    U(u_lpos); U(u_ldir); U(u_latt); U(u_lspot); U(u_fog); U(u_fogcolor); U(u_tfactor); U(u_aref); U(u_psize);
+    U(u_lpos); U(u_ldir); U(u_latt); U(u_lspot); U(u_fog); U(u_fogcolor); U(u_tfactor); U(u_aref); U(u_psize); U(u_xs);
     glUseProgram(p->prog);
     for (int s = 0; s < 8; s++) {
         char n[16]; snprintf(n, sizeof n, "u_tex%d", s);
@@ -564,7 +607,11 @@ static int bind_state(Device *d, uint32_t fvf) {
     bind_target(d);
     uint32_t *rs = d->rs;
     int rhw = (fvf & FVF_POSMASK) == FVF_XYZRHW;
-    glViewport((GLint)d->vp.x, (GLint)d->vp.y, (GLsizei)d->vp.w, (GLsizei)d->vp.h);
+    int vx = (int)d->vp.x, vy = (int)d->vp.y, vw = (int)d->vp.w, vh = (int)d->vp.h, vfull;
+    map_rect(d, &vx, &vy, &vw, &vh, &vfull);
+    glViewport(vx, vy, vw, vh);
+    float xs = 1;
+    if (vfull && on_screen(d) && !(rhw && cur_stretch)) xs = ((float)vir_w / (float)vir_h) / ((float)scr_w / (float)scr_h);
     if (rhw) glDepthRangef(0, 1); else glDepthRangef(d->vp.minz, d->vp.maxz);
     glDisable(GL_SCISSOR_TEST);
     int depth = rs[7] && d->ds;
@@ -641,7 +688,8 @@ static int bind_state(Device *d, uint32_t fvf) {
     float fc[4]; argb(rs[34], fc); glUniform4fv(p->u_fogcolor, 1, fc);
     float fog[4] = {f32u(rs[36]), f32u(rs[37]), f32u(rs[38]), 0}; glUniform4fv(p->u_fog, 1, fog);
     glUniform1f(p->u_aref, (float)(rs[24] & 255));
-    glUniform1f(p->u_psize, f32u(rs[154]) > 0 ? f32u(rs[154]) : 1.0f);
+    glUniform1f(p->u_psize, (f32u(rs[154]) > 0 ? f32u(rs[154]) : 1.0f) * (on_screen(d) ? scr_s : 1.0f));
+    glUniform1f(p->u_xs, xs);
     if (k.lighting) {
         float mat[16] = {0};
         memcpy(mat, d->mat.diffuse, 16); memcpy(mat + 4, d->mat.ambient, 16); memcpy(mat + 8, d->mat.specular, 16); memcpy(mat + 12, d->mat.emissive, 16);
@@ -743,8 +791,25 @@ static void bind_buffer(GLenum target, Resource *r) {
     if (r->dirty) { glBufferData(target, r->size, G + r->mem, GL_DYNAMIC_DRAW); r->dirty = 0; }
 }
 
+// Does this pre-transformed draw span the whole virtual width (backgrounds, fades)? Then stretch it.
+static void rhw_span(Device *d, uint32_t base, uint32_t stride, uint32_t first, uint32_t n) {
+    cur_stretch = 0;
+    if ((d->vshader & FVF_POSMASK) != FVF_XYZRHW || !on_screen(d) || !stride || n > 65536) return;
+    float lo = 1e30f, hi = -1e30f;
+    for (uint32_t i = 0; i < n; i++) {
+        float x = f32u(LD32(base + (first + i) * stride));
+        if (x < lo) lo = x;
+        if (x > hi) hi = x;
+    }
+    cur_stretch = lo <= 1.0f && hi >= (float)vir_w - 1.0f;
+}
+static uint32_t prim_verts(uint32_t prim, uint32_t count) {
+    return prim == 1 ? count : prim == 2 ? count * 2 : prim == 3 ? count + 1 : prim == 4 ? count * 3 : count + 2;
+}
+
 void gl_draw(Device *d, uint32_t prim, uint32_t start, uint32_t count) {
     if (!on_gl_thread() || !count || !d->stream[0]) return;
+    rhw_span(d, d->stream[0]->mem, d->stream_stride[0] ? d->stream_stride[0] : fvf_stride(d->vshader), start, prim_verts(prim, count));
     if (!bind_state(d, d->vshader)) return;
     uint32_t stride = d->stream_stride[0] ? d->stream_stride[0] : fvf_stride(d->vshader);
     bind_buffer(GL_ARRAY_BUFFER, d->stream[0]);
@@ -754,6 +819,7 @@ void gl_draw(Device *d, uint32_t prim, uint32_t start, uint32_t count) {
 }
 void gl_draw_indexed(Device *d, uint32_t prim, uint32_t min_index, uint32_t num_vertices, uint32_t start_index, uint32_t count) {
     if (!on_gl_thread() || !count || !d->stream[0] || !d->indices) return;
+    rhw_span(d, d->stream[0]->mem, d->stream_stride[0] ? d->stream_stride[0] : fvf_stride(d->vshader), d->base_vertex + min_index, num_vertices);
     if (!bind_state(d, d->vshader)) return;
     uint32_t stride = d->stream_stride[0] ? d->stream_stride[0] : fvf_stride(d->vshader);
     bind_buffer(GL_ARRAY_BUFFER, d->stream[0]);
@@ -766,6 +832,7 @@ void gl_draw_indexed(Device *d, uint32_t prim, uint32_t min_index, uint32_t num_
 }
 void gl_draw_up(Device *d, uint32_t prim, uint32_t count, uint32_t data, uint32_t stride) {
     if (!on_gl_thread() || !count) return;
+    rhw_span(d, data, stride, 0, prim_verts(prim, count));
     if (!bind_state(d, d->vshader)) return;
     GLsizei n; GLenum mode = gl_prim(prim, count, &n);
     glBindBuffer(GL_ARRAY_BUFFER, stream_vbo);
@@ -777,6 +844,7 @@ void gl_draw_up(Device *d, uint32_t prim, uint32_t count, uint32_t data, uint32_
 void gl_draw_indexed_up(Device *d, uint32_t prim, uint32_t min_index, uint32_t num_vertices, uint32_t count,
                         uint32_t idata, uint32_t ifmt, uint32_t vdata, uint32_t stride) {
     if (!on_gl_thread() || !count) return;
+    rhw_span(d, vdata, stride, min_index, num_vertices);
     if (!bind_state(d, d->vshader)) return;
     GLsizei n; GLenum mode = gl_prim(prim, count, &n);
     int i32 = ifmt == FMT_INDEX32;
@@ -809,7 +877,9 @@ void gl_clear(Device *d, uint32_t count, uint32_t rects, uint32_t flags, uint32_
             if (r[3] < y1) y1 = r[3];
         }
         if (x1 <= x0 || y1 <= y0) continue;
-        glScissor(x0, y0, x1 - x0, y1 - y0);
+        int cx = x0, cy = y0, cw = x1 - x0, ch = y1 - y0, cfull;
+        map_rect(d, &cx, &cy, &cw, &ch, &cfull);
+        glScissor(cx, cy, cw, ch);
         glClear(m);
     }
     glDisable(GL_SCISSOR_TEST);
@@ -827,7 +897,11 @@ void gl_copy_surface(Device *d, Surface *src, const int *r, Surface *dst, int dx
     GLint draw_fbo; glGetIntegerv(GL_FRAMEBUFFER_BINDING, &draw_fbo);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read_fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw_fbo);
-    glBlitFramebuffer(r[0], r[1], r[2], r[3], dx, dy, dx + r[2] - r[0], dy + r[3] - r[1], GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    int sx = r[0], sy = r[1], sw = r[2] - r[0], sh = r[3] - r[1], tx = dx, ty = dy, tw = sw, th = sh, f1, f2;
+    d->rt = src; if (is_screen(d, src)) map_rect(d, &sx, &sy, &sw, &sh, &f1);
+    d->rt = dst; if (is_screen(d, dst)) map_rect(d, &tx, &ty, &tw, &th, &f2);
+    glBlitFramebuffer(sx, sy, sx + sw, sy + sh, tx, ty, tx + tw, ty + th, GL_COLOR_BUFFER_BIT,
+                      sw == tw && sh == th ? GL_NEAREST : GL_LINEAR);
     d->rt = ort; d->ds = ods;
 }
 
@@ -883,28 +957,44 @@ void gl_present(Device *d) {
     bind_target(d);
     d->rt = ort; d->ds = ods;
     GLint fbo; glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);
+    int bw = surf_w_of(d, d->backbuffer), bh = surf_h_of(d, d->backbuffer);
     if (dump_every && d->frame % (unsigned)dump_every == 0) {
-        uint8_t *px = malloc((size_t)d->bb_w * (size_t)d->bb_h * 4);
-        glReadPixels(0, 0, d->bb_w, d->bb_h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        uint8_t *px = malloc((size_t)bw * (size_t)bh * 4);
+        glReadPixels(0, 0, bw, bh, GL_RGBA, GL_UNSIGNED_BYTE, px);
         char path[512]; snprintf(path, sizeof path, "%s/frame_%05u.png", dump_dir, d->frame);
-        write_png(path, px, d->bb_w, d->bb_h);
+        write_png(path, px, bw, bh);
         free(px);
     }
     switch_window();
     gl_bb_w = d->bb_w; gl_bb_h = d->bb_h;
     if (win_surface != pb_surface) {   // aspect-fit, black bars
-        int w = surf_w, h = surf_h;
-        if ((long)w * d->bb_h > (long)h * d->bb_w) w = (int)((long)h * d->bb_w / d->bb_h);
-        else h = (int)((long)w * d->bb_h / d->bb_w);
-        int x = (surf_w - w) / 2, y = (surf_h - h) / 2;
-        gl_view[0] = x; gl_view[1] = y; gl_view[2] = w; gl_view[3] = h;
+        eglQuerySurface(dpy, win_surface, EGL_WIDTH, &surf_w);
+        eglQuerySurface(dpy, win_surface, EGL_HEIGHT, &surf_h);
+        int avail_h = surf_h - (gl_ime_h > 0 && gl_ime_h < surf_h * 3 / 4 ? gl_ime_h : 0);
+        int w = surf_w, h = avail_h;
+        if ((long)w * bh > (long)h * bw) w = (int)((long)h * bw / bh);
+        else h = (int)((long)w * bh / bw);
+        int x = (surf_w - w) / 2, y = (avail_h - h) / 2;
+        // touch maps to the game's virtual screen, which is the centred 4:3 part of the back buffer
+        float k = (float)w / (float)bw;
+        gl_view[0] = x + (int)lroundf(scr_ox * k); gl_view[1] = y;
+        gl_view[2] = (int)lroundf((float)vir_w * scr_s * k); gl_view[3] = h;
         glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)fbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
         glDisable(GL_SCISSOR_TEST);
         glColorMask(1, 1, 1, 1);
         glClearColor(0, 0, 0, 1);
         glClear(GL_COLOR_BUFFER_BIT);
-        glBlitFramebuffer(0, 0, d->bb_w, d->bb_h, x, surf_h - y, x + w, surf_h - y - h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        glBlitFramebuffer(0, 0, bw, bh, x, surf_h - y, x + w, surf_h - y - h, GL_COLOR_BUFFER_BIT, bw == w && bh == h ? GL_NEAREST : GL_LINEAR);
+        if (dump_every && d->frame % (unsigned)dump_every == 0) {
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+            uint8_t *px = malloc((size_t)surf_w * (size_t)surf_h * 4);
+            glReadPixels(0, 0, surf_w, surf_h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            char path[512]; snprintf(path, sizeof path, "%s/win_%05u.png", dump_dir, d->frame);
+            write_png(path, px, surf_w, surf_h);
+            free(px);
+            fprintf(stderr, "[gl] present blit %dx%d -> (%d,%d %dx%d) of %dx%d\n", bw, bh, x, y, w, h, surf_w, surf_h);
+        }
         eglSwapBuffers(dpy, win_surface);
     }
     static struct timespec t0;

@@ -1,0 +1,6 @@
+# Functions whose entry calls probe_hit(addr) in the runtime.
+# Text-field widgets: they read the typed-character buffer (FUN_00840b0c) while a field has focus;
+# the platform layer shows the soft keyboard while any of them runs.
+72ebfc text field
+72f37c text field
+72f4a8 text field

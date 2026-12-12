@@ -17,7 +17,7 @@ int game_main(const char *exe, const char *root);
 void gl_set_window(void *w);
 void input_pointer(int cx, int cy, int button, int down);
 void input_key(int dik, int vk, int ch, int down);
-extern int gl_view[4], gl_bb_w, gl_bb_h;
+extern int gl_view[4], gl_bb_w, gl_bb_h, gl_target_w, gl_target_h;
 void android_text_init(JavaVM *vm);
 
 // ---- logging: stdout/stderr -> logcat and files/log.txt --------------------------------------
@@ -94,21 +94,29 @@ static void load_keymap(const char *dir) {
 
 // ---- JNI helpers on the activity thread: soft keyboard, key characters ------------------------
 static struct android_app *g_app;
-static JNIEnv *main_env(void) {
-    static JNIEnv *e;
-    if (!e) (*g_app->activity->vm)->AttachCurrentThread(g_app->activity->vm, &e, NULL);
+static JNIEnv *main_env(void) {   // this thread's JNIEnv (attaching it if needed)
+    JavaVM *vm = g_app->activity->vm;
+    JNIEnv *e = NULL;
+    if ((*vm)->GetEnv(vm, (void **)&e, JNI_VERSION_1_6) != JNI_OK) (*vm)->AttachCurrentThread(vm, &e, NULL);
     return e;
 }
-static void toggle_keyboard(void) {
+// The game is waiting for text (a text field has focus): show or hide the soft keyboard.
+static void text_input(int active) {
     JNIEnv *e = main_env();
     jobject act = g_app->activity->clazz;
     jclass cAct = (*e)->GetObjectClass(e, act);
-    jobject imm = (*e)->CallObjectMethod(e, act, (*e)->GetMethodID(e, cAct, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;"),
-                                         (*e)->NewStringUTF(e, "input_method"));
-    jclass cImm = (*e)->GetObjectClass(e, imm);
-    (*e)->CallVoidMethod(e, imm, (*e)->GetMethodID(e, cImm, "toggleSoftInput", "(II)V"), 2 /* SHOW_FORCED */, 0);
+    (*e)->CallVoidMethod(e, act, (*e)->GetMethodID(e, cAct, "setKeyboard", "(Z)V"), (jboolean)(active != 0));
     if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionDescribe(e); (*e)->ExceptionClear(e); }
-    (*e)->DeleteLocalRef(e, imm); (*e)->DeleteLocalRef(e, cImm); (*e)->DeleteLocalRef(e, cAct);
+    (*e)->DeleteLocalRef(e, cAct);
+    fprintf(stderr, "[input] text field %s: soft keyboard %s\n", active ? "active" : "closed", active ? "shown" : "hidden");
+}
+static void toggle_keyboard(void) {   // PsoActivity.toggleKeyboard (focuses its text sink)
+    JNIEnv *e = main_env();
+    jobject act = g_app->activity->clazz;
+    jclass cAct = (*e)->GetObjectClass(e, act);
+    (*e)->CallVoidMethod(e, act, (*e)->GetMethodID(e, cAct, "toggleKeyboard", "()V"));
+    if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionDescribe(e); (*e)->ExceptionClear(e); }
+    (*e)->DeleteLocalRef(e, cAct);
     fprintf(stderr, "[input] soft keyboard toggled\n");
 }
 static int key_char(int device, int ak, int meta) {   // KeyCharacterMap.load(device).get(keycode, meta)
@@ -132,6 +140,28 @@ static void key_full(int ak, int down, int ch) {
     if (vk == 0x0D || vk == 0x08 || vk == 0x1B) ch = vk;
     input_key(dik, vk, ch, down);
 }
+// ---- PsoActivity natives: text from the soft keyboard's InputConnection --------------------------
+JNIEXPORT void JNICALL Java_com_psobb_port_PsoActivity_nativeText(JNIEnv *e, jclass c, jstring s) {
+    const jchar *u = (*e)->GetStringChars(e, s, NULL);
+    jsize n = (*e)->GetStringLength(e, s);
+    for (jsize i = 0; i < n; i++) {
+        int ch = u[i];
+        if (input_trace) fprintf(stderr, "[input] ime char %d\n", ch);
+        if (ch == '\n') { key_full(AKEYCODE_ENTER, 1, 0); key_full(AKEYCODE_ENTER, 0, 0); }
+        else input_key(0, 0, ch, 1);
+    }
+    (*e)->ReleaseStringChars(e, s, u);
+    (void)c;
+}
+JNIEXPORT void JNICALL Java_com_psobb_port_PsoActivity_nativeKey(JNIEnv *e, jclass c, jint k, jboolean down) {
+    key_full(k, down, 0); (void)e; (void)c;
+}
+extern int gl_ime_h;
+JNIEXPORT void JNICALL Java_com_psobb_port_PsoActivity_nativeImeHeight(JNIEnv *e, jclass c, jint px) {
+    gl_ime_h = px; (void)e; (void)c;
+    if (input_trace) fprintf(stderr, "[input] keyboard height %d\n", px);
+}
+
 static void key(int ak, int down, int shift) { key_full(ak, down, 0); (void)shift; }
 
 // analog stick / hat -> arrow keys
@@ -205,6 +235,11 @@ static void on_cmd(struct android_app *app, int32_t cmd) {
     switch (cmd) {
     case APP_CMD_INIT_WINDOW:
         if (!app->window) break;
+        if (!gl_target_w) {
+            gl_target_w = ANativeWindow_getWidth(app->window); gl_target_h = ANativeWindow_getHeight(app->window);
+            if (gl_target_h > gl_target_w) { int t = gl_target_w; gl_target_w = gl_target_h; gl_target_h = t; }
+            fprintf(stderr, "[android] window %dx%d\n", gl_target_w, gl_target_h);
+        }
         gl_set_window(app->window);
         if (!started) {
             started = 1;
@@ -245,6 +280,7 @@ void android_main(struct android_app *app) {
         fclose(ef);
     }
     input_trace = getenv("INPUT_TRACE") != NULL;
+    { extern void (*text_input_hook)(int); const char *k = getenv("PSO_AUTO_KEYBOARD"); if (!k || atoi(k)) text_input_hook = text_input; }
     default_keymap();
     load_keymap(game_dir);
     ANativeActivity_setWindowFlags(app->activity, AWINDOW_FLAG_KEEP_SCREEN_ON | AWINDOW_FLAG_FULLSCREEN, 0);

@@ -25,9 +25,24 @@ The game connects to `localhost`. Two ways to reach newserv on the PC:
 
 ## Typing
 
-Left-stick click (L3) or a two-finger tap toggles the soft keyboard. Hardware keyboards work too.
+The soft keyboard opens by itself while a game text field is being edited (select the field and press A)
+and closes when the field is confirmed (keyboard's done key / Enter) or left. The picture moves above the
+keyboard while it is open. Left-stick click (L3) or a two-finger tap toggles it by hand;
+`PSO_AUTO_KEYBOARD=0` turns the automatic behaviour off. Hardware keyboards work too.
+
+Soft keyboards deliver text through an InputConnection, which a bare NativeActivity lacks, so the app's
+activity (`android/java/.../PsoActivity.java`) adds a hidden text view that forwards it to the game.
+
+## Display
+
+The game renders at the screen's native resolution (1920x1080 on a 16:9 device), not 640x480:
+3D scenes widen to fill 16:9 (Hor+), 2D menus stay 4:3 in the centre, and full-width 2D layers
+(fades, backgrounds) stretch to the edges. Override with `PSO_RES=WxH` or `PSO_ASPECT=4:3`.
 
 ## Debug
 
-`files/game/env.txt`: `KEY=VALUE` lines set environment variables (`INPUT_TRACE=1`, `IMPORT_TRACE=1`, `FILE_TRACE=1`).
+`files/game/env.txt`: `KEY=VALUE` lines set environment variables (`INPUT_TRACE=1`, `IMPORT_TRACE=1`, `FILE_TRACE=1`,
+`D3D_DUMP=n` + `D3D_DUMP_DIR=...` to save every n-th frame).
+`PSO_FPS=n` overrides the game's frame limiter, but the game logic runs one step per frame, so anything
+other than 30 changes game speed; it is a test switch, not a 60 fps mode.
 `files/log_prev.txt` keeps the previous run's log.

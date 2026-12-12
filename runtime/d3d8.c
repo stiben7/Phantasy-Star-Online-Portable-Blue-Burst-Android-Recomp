@@ -460,7 +460,16 @@ static void dev_Reset(Cpu *c) {
     RET(gl_init(d) ? D3DERR_NOTAVAILABLE : S_OK);
 }
 void input_frame(void);
-static void dev_Present(Cpu *c) { DEV; gl_present(d); d->frame++; input_frame(); RET(S_OK); }
+// Frame pacing: the game's limiter (0x82C43C) waits for a QPC period (10 MHz ticks) stored at
+// 0xACBE50 (set to n/60 s by 0x82C40C; n = 2 -> 30 fps). PSO_FPS overrides it (0 = unlocked).
+static void pace(void) {
+    static int fps = -2;
+    if (fps == -2) { const char *e = getenv("PSO_FPS"); fps = e ? atoi(e) : -1; if (fps >= 0) fprintf(stderr, "[d3d] frame rate override %d\n", fps); }
+    if (fps < 0) return;
+    uint64_t period = fps ? 10000000u / (unsigned)fps : 0;
+    ST32(0xACBE50, (uint32_t)period); ST32(0xACBE54, (uint32_t)(period >> 32));
+}
+static void dev_Present(Cpu *c) { DEV; gl_present(d); d->frame++; input_frame(); pace(); RET(S_OK); }
 static void dev_GetBackBuffer(Cpu *c) { DEV; ST32(ARG(3), d->backbuffer->guest); RET(S_OK); }
 static void dev_GetRasterStatus(Cpu *c) { ST32(ARG(1), 0); ST32(ARG(1) + 4, 0); RET(S_OK); }
 static void dev_SetGammaRamp(Cpu *c) {}

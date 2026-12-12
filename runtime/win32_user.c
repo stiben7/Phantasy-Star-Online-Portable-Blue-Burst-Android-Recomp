@@ -181,6 +181,18 @@ static void imp_GetKeyboardLayout(Cpu *c) { W32(EAX, 0x04090409); }
 // ---- imm32 (no input method editor) ---------------------------------------------------------
 static void ret0(Cpu *c) { W32(EAX, 0); }
 static void ret1(Cpu *c) { W32(EAX, 1); }
+// The game's text-field widgets run every frame while a field has focus (recomp/probes.txt): that
+// is how the platform layer knows to show the soft keyboard.
+void (*text_input_hook)(int active);
+static unsigned frame_no, field_frame;
+static int field_seen, text_active;
+void probe_hit(uint32_t fn) { (void)fn; field_frame = frame_no; field_seen = 1; }
+void imp_ImmGetContext(Cpu *c) { W32(EAX, 0); }
+static void text_input_frame(void) {
+    frame_no++;
+    int act = field_seen && frame_no - field_frame <= 4;
+    if (act != text_active) { text_active = act; if (text_input_hook) text_input_hook(act); }
+}
 static void imp_ImmGetConversionStatus(Cpu *c) { if (ARG(1)) ST32(ARG(1), 0); if (ARG(2)) ST32(ARG(2), 0); W32(EAX, 1); }
 
 // ---- gdi32: memory DCs, DIB sections and fonts; text through the host rasterizer --------------
@@ -429,6 +441,7 @@ void input_key(int dik, int vk, int ch, int down) {
     }
 }
 void input_frame(void) {   // called once per Present
+    text_input_frame();
     uint32_t h = main_hwnd();
     pthread_mutex_lock(&qlock);
     int have = char_head != char_tail;

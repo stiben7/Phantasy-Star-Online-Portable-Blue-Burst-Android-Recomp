@@ -125,6 +125,7 @@ static void imp_MessageBoxW(Cpu *c) {
     W32(EAX, 1);
 }
 
+void imp_ImmGetContext(Cpu *c);   // win32_user.c
 const ImportDef win32_imports[] = {
     {"ADVAPI32.DLL!RegOpenKeyA", 3, imp_RegOpenKey},
     {"ADVAPI32.DLL!RegCreateKeyA", 3, imp_RegOpenKey},
@@ -144,7 +145,7 @@ const ImportDef win32_imports[] = {
     {"KERNEL32.DLL!InterlockedExchangeAdd", 2, imp_InterlockedExchangeAdd},
     {"KERNEL32.DLL!InterlockedCompareExchange", 3, imp_InterlockedCompareExchange},
     {"KERNEL32.DLL!VirtualQuery", 3, imp_VirtualQuery},
-    {"IMM32.DLL!ImmGetContext", 1, 0},
+    {"IMM32.DLL!ImmGetContext", 1, imp_ImmGetContext},
     {"IMM32.DLL!ImmAssociateContext", 2, 0},
     {"IMM32.DLL!ImmIsIME", 1, 0},
     {0, 0, 0},

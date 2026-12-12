@@ -9,7 +9,7 @@ Execution model (see runtime/recomp.h):
   * unique (temporary) varnodes become C locals
   * guest CALL/RETURN map to C call/return; the x86 stack itself stays in guest memory
 """
-import sys, collections
+import sys, os, collections
 
 class Varnode:
     __slots__ = ('space', 'off', 'size')
@@ -81,6 +81,9 @@ class Gen:
                 f = self.by_entry.get(owner)
                 if f and f.contains(h): self.resume[h] = owner
                 else: print(f'warning: __except block {h:x} not inside {owner:x}')
+        # functions whose entry notifies the runtime: probe_hit(addr) (recomp/probes.txt)
+        pf = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'probes.txt')
+        self.probes = {int(l.split()[0], 16) for l in open(pf) if l.strip() and not l.startswith('#')} if os.path.exists(pf) else set()
         self.resume_by_owner = collections.defaultdict(list)
         for h, o in self.resume.items(): self.resume_by_owner[o].append(h)
 
@@ -253,6 +256,7 @@ class Gen:
             cases = ' '.join(f'case {h:#x}u: goto L_{h:x};' for h in hs)
             pro = f'  SEH_FRAME({f.entry:#x}u) {{ switch (rf_.target) {{ {cases} default: guest_bad_resume(c, rf_.target); }} }}\n'
         if f.entry in HOOKS: pro += f'  guest_hook(c, {f.entry:#x}u);\n'
+        if f.entry in self.probes: pro = f'  probe_hit({f.entry:#x}u);\n' + pro
         return (f'void f_{f.entry:x}(Cpu *c) {{ /* {f.name} */\n  {decl}\n{pro}' + '\n'.join(body) + '\n}\n')
 
     def emit(self, outdir, per_file=400):
@@ -304,6 +308,9 @@ if __name__ == '__main__':
     lo, hi = 0x401000, 0x8CC000
     miss = sorted(t for t in g.missing if lo <= t < hi)
     print(f'{len(miss)} branch targets without a function')
-    with open(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 'branch_extras.txt'), 'a') as bf:
-        for t in miss: bf.write(f'N {t:x}\n')
+    bp = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 'branch_extras.txt')
+    have = {l.strip() for l in open(bp)} if _os.path.exists(bp) else set()
+    with open(bp, 'a') as bf:
+        for t in miss:
+            if f'N {t:x}' not in have: bf.write(f'N {t:x}\n')
     for k, n in bad.most_common(20): print(f'  unsupported: {k} x{n}')

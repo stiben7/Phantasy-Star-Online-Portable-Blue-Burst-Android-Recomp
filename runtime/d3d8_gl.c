@@ -598,10 +598,13 @@ static GLenum gl_wrap(uint32_t a) { return a == 2 || a == 5 ? GL_MIRRORED_REPEAT
 // may read back, is unchanged): V' = V * T(0,0,dist) * Rx(pitch) * T(0,0,-dist) in D3D row-vector
 // convention, the target being at (0,0,-dist) in this right-handed view space. Only the game's main camera view (the matrix at 0xacbf80) is tilted.
 extern float cam_pitch;
+static const float *tilt_ref;   // while replaying a blended frame: the view the game set for this draw
+static float replay_t = 1, pitch_shown;   // blend position of the frame being drawn; tilt of the last tick shown
+static void interp_flush(Device *d);
 static const float *tilted_view(const float *v, float *out) {
-    if (cam_pitch == 0) return v;
-    const float *main_view = (const float *)(G + 0xacbf80);
-    for (int i = 0; i < 16; i++) if (fabsf(v[i] - main_view[i]) > 1e-3f) return v;
+    if (cam_pitch == 0 && pitch_shown == 0) return v;
+    const float *main_view = (const float *)(G + 0xacbf80), *ref = tilt_ref ? tilt_ref : v;
+    for (int i = 0; i < 16; i++) if (fabsf(ref[i] - main_view[i]) > 1e-3f) return v;
     uint32_t cam = LD32(0xa48a54);
     if (!cam || LD32(cam) != 0xafc590u) return v;
     float e[3], t[3];
@@ -609,7 +612,9 @@ static const float *tilted_view(const float *v, float *out) {
     float dist = sqrtf((t[0] - e[0]) * (t[0] - e[0]) + (t[1] - e[1]) * (t[1] - e[1]) + (t[2] - e[2]) * (t[2] - e[2]));
     if (!(dist > 1 && dist < 10000)) return v;
     dist = -dist;   // Ninja's view space is right-handed: the camera looks down -z, so the target is at z = -dist
-    float c = cosf(cam_pitch), sn = sinf(cam_pitch);
+    float pitch = pitch_shown + (cam_pitch - pitch_shown) * replay_t;
+    if (pitch == 0) return v;
+    float c = cosf(pitch), sn = sinf(pitch);
     // M = T(0,0,-dist) * Rx * T(0,0,dist): a row vector (x,y,z,1) maps to
     // (x, y c - (z-dist) s, y s + (z-dist) c + dist, 1)
     float m[16] = {1, 0, 0, 0,   0, c, sn, 0,   0, -sn, c, 0,   0, dist * sn, dist - dist * c, 1};
@@ -821,12 +826,12 @@ static void bind_buffer(GLenum target, Resource *r) {
 }
 
 // Does this pre-transformed draw span the whole virtual width (backgrounds, fades)? Then stretch it.
-static void rhw_span(Device *d, uint32_t base, uint32_t stride, uint32_t first, uint32_t n) {
+static void rhw_span(Device *d, const uint8_t *base, uint32_t stride, uint32_t first, uint32_t n) {
     cur_stretch = 0;
     if ((d->vshader & FVF_POSMASK) != FVF_XYZRHW || !on_screen(d) || !stride || n > 65536) return;
     float lo = 1e30f, hi = -1e30f;
     for (uint32_t i = 0; i < n; i++) {
-        float x = f32u(LD32(base + (first + i) * stride));
+        float x; memcpy(&x, base + (size_t)(first + i) * stride, 4);
         if (x < lo) lo = x;
         if (x > hi) hi = x;
     }
@@ -836,9 +841,9 @@ static uint32_t prim_verts(uint32_t prim, uint32_t count) {
     return prim == 1 ? count : prim == 2 ? count * 2 : prim == 3 ? count + 1 : prim == 4 ? count * 3 : count + 2;
 }
 
-void gl_draw(Device *d, uint32_t prim, uint32_t start, uint32_t count) {
-    if (!on_gl_thread() || !count || !d->stream[0]) return;
-    rhw_span(d, d->stream[0]->mem, d->stream_stride[0] ? d->stream_stride[0] : fvf_stride(d->vshader), start, prim_verts(prim, count));
+static void x_draw(Device *d, uint32_t prim, uint32_t start, uint32_t count) {
+    if (!count || !d->stream[0]) return;
+    rhw_span(d, G + d->stream[0]->mem, d->stream_stride[0] ? d->stream_stride[0] : fvf_stride(d->vshader), start, prim_verts(prim, count));
     if (!bind_state(d, d->vshader)) return;
     uint32_t stride = d->stream_stride[0] ? d->stream_stride[0] : fvf_stride(d->vshader);
     bind_buffer(GL_ARRAY_BUFFER, d->stream[0]);
@@ -846,9 +851,9 @@ void gl_draw(Device *d, uint32_t prim, uint32_t start, uint32_t count) {
     GLsizei n; GLenum mode = gl_prim(prim, count, &n);
     glDrawArrays(mode, (GLint)start, n);
 }
-void gl_draw_indexed(Device *d, uint32_t prim, uint32_t min_index, uint32_t num_vertices, uint32_t start_index, uint32_t count) {
-    if (!on_gl_thread() || !count || !d->stream[0] || !d->indices) return;
-    rhw_span(d, d->stream[0]->mem, d->stream_stride[0] ? d->stream_stride[0] : fvf_stride(d->vshader), d->base_vertex + min_index, num_vertices);
+static void x_draw_indexed(Device *d, uint32_t prim, uint32_t min_index, uint32_t num_vertices, uint32_t start_index, uint32_t count) {
+    if (!count || !d->stream[0] || !d->indices) return;
+    rhw_span(d, G + d->stream[0]->mem, d->stream_stride[0] ? d->stream_stride[0] : fvf_stride(d->vshader), d->base_vertex + min_index, num_vertices);
     if (!bind_state(d, d->vshader)) return;
     uint32_t stride = d->stream_stride[0] ? d->stream_stride[0] : fvf_stride(d->vshader);
     bind_buffer(GL_ARRAY_BUFFER, d->stream[0]);
@@ -859,35 +864,33 @@ void gl_draw_indexed(Device *d, uint32_t prim, uint32_t min_index, uint32_t num_
     glDrawElements(mode, n, i32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, (const void *)(uintptr_t)(start_index * (i32 ? 4u : 2u)));
     (void)min_index; (void)num_vertices;
 }
-void gl_draw_up(Device *d, uint32_t prim, uint32_t count, uint32_t data, uint32_t stride) {
-    if (!on_gl_thread() || !count) return;
+static void x_draw_up(Device *d, uint32_t prim, uint32_t count, const uint8_t *data, uint32_t stride) {
+    if (!count) return;
     rhw_span(d, data, stride, 0, prim_verts(prim, count));
     if (!bind_state(d, d->vshader)) return;
     GLsizei n; GLenum mode = gl_prim(prim, count, &n);
     glBindBuffer(GL_ARRAY_BUFFER, stream_vbo);
-    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)n * stride, G + data, GL_STREAM_DRAW);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)n * stride, data, GL_STREAM_DRAW);
     setup_attribs(d->vshader, stride, 0);
     glDrawArrays(mode, 0, n);
-    d->stream[0] = NULL; d->stream_stride[0] = 0;   // D3D8 resets stream 0 after *UP draws
 }
-void gl_draw_indexed_up(Device *d, uint32_t prim, uint32_t min_index, uint32_t num_vertices, uint32_t count,
-                        uint32_t idata, uint32_t ifmt, uint32_t vdata, uint32_t stride) {
-    if (!on_gl_thread() || !count) return;
+static void x_draw_indexed_up(Device *d, uint32_t prim, uint32_t min_index, uint32_t num_vertices, uint32_t count,
+                              const uint8_t *idata, uint32_t ifmt, const uint8_t *vdata, uint32_t stride) {
+    if (!count) return;
     rhw_span(d, vdata, stride, min_index, num_vertices);
     if (!bind_state(d, d->vshader)) return;
     GLsizei n; GLenum mode = gl_prim(prim, count, &n);
     int i32 = ifmt == FMT_INDEX32;
     glBindBuffer(GL_ARRAY_BUFFER, stream_vbo);
-    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(min_index + num_vertices) * stride, G + vdata, GL_STREAM_DRAW);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(min_index + num_vertices) * stride, vdata, GL_STREAM_DRAW);
     setup_attribs(d->vshader, stride, 0);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, stream_ibo);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, n * (i32 ? 4 : 2), G + idata, GL_STREAM_DRAW);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, n * (i32 ? 4 : 2), idata, GL_STREAM_DRAW);
     glDrawElements(mode, n, i32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, 0);
-    d->stream[0] = NULL; d->indices = NULL;
 }
 
-void gl_clear(Device *d, uint32_t count, uint32_t rects, uint32_t flags, uint32_t color, float z, uint32_t stencil) {
-    if (!on_gl_thread()) return;
+// rects: host copy of `count` D3DRECTs (or NULL)
+static void x_clear(Device *d, uint32_t count, const int32_t *rects, uint32_t flags, uint32_t color, float z, uint32_t stencil) {
     flush_dead();
     bind_target(d);
     GLbitfield m = 0;
@@ -899,7 +902,7 @@ void gl_clear(Device *d, uint32_t count, uint32_t rects, uint32_t flags, uint32_
     for (uint32_t i = 0; i < n; i++) {
         int x0 = (int)d->vp.x, y0 = (int)d->vp.y, x1 = x0 + (int)d->vp.w, y1 = y0 + (int)d->vp.h;
         if (count && rects) {
-            int r[4]; for (int k2 = 0; k2 < 4; k2++) r[k2] = (int)LD32(rects + 16 * i + 4 * (uint32_t)k2);
+            const int32_t *r = rects + 4 * i;
             if (r[0] > x0) x0 = r[0];
             if (r[1] > y0) y0 = r[1];
             if (r[2] < x1) x1 = r[2];
@@ -916,6 +919,7 @@ void gl_clear(Device *d, uint32_t count, uint32_t rects, uint32_t flags, uint32_
 
 void gl_copy_surface(Device *d, Surface *src, const int *r, Surface *dst, int dx, int dy) {
     if (!on_gl_thread()) return;
+    interp_flush(d);
     static int warned;
     if (!warned++) fprintf(stderr, "[gl] CopyRects between GPU surfaces: using framebuffer blit\n");
     Surface *ort = d->rt, *ods = d->ds;
@@ -978,8 +982,10 @@ static void write_png(const char *path, const uint8_t *rgba, int w, int h) {
     fclose(f); free(raw); free(z);
 }
 
-void gl_present(Device *d) {
-    if (!on_gl_thread()) return;
+static unsigned shown_frames;
+static unsigned ist_cmds, ist_match, ist_vblend, ist_vcut;   // blending stats for the log
+static void x_present(Device *d) {
+    shown_frames++;
     flush_dead();
     Surface *ort = d->rt, *ods = d->ds;
     d->rt = d->backbuffer; d->ds = NULL;
@@ -1032,10 +1038,346 @@ void gl_present(Device *d) {
     if (!t0.tv_sec) t0 = t;
     double dt = (double)(t.tv_sec - t0.tv_sec) + (double)(t.tv_nsec - t0.tv_nsec) * 1e-9;
     if (dt >= 5.0) {
-        fprintf(stderr, "[gl] frame %u: %.1f fps, %u draws last frame, %d programs\n", d->frame, (double)(d->frame - last_frame) / dt, draws_this_frame, nprogs);
-        t0 = t; last_frame = d->frame;
+        static unsigned last_shown;
+        if (ist_cmds) fprintf(stderr, "[gl] blending: %u%% of draws matched, views %u blended / %u cut\n", ist_match * 100 / ist_cmds, ist_vblend, ist_vcut);
+        ist_cmds = ist_match = ist_vblend = ist_vcut = 0;
+        fprintf(stderr, "[gl] frame %u: %.1f game fps, %.1f shown fps, %u draws last frame, %d programs\n", d->frame, (double)(d->frame - last_frame) / dt,
+                (double)(shown_frames - last_shown) / dt, draws_this_frame, nprogs);
+        t0 = t; last_frame = d->frame; last_shown = shown_frames;
     }
     draws_this_frame = 0;
     GLenum err = glGetError();
     if (err) { static int n; if (n++ < 10) fprintf(stderr, "[gl] GL error %x at frame %u\n", err, d->frame); }
+}
+
+// ---- frame interpolation ---------------------------------------------------------------------------
+// The game ticks at 30 Hz. To show more frames than that, each tick's draw calls are recorded with
+// the state they use instead of being drawn. At Present the frame is replayed once per displayed
+// frame: first blended with the previous tick (matrices and dynamic vertex positions moved part of the
+// way, draw by draw), then as the game drew it. Draws are matched between ticks by what they draw
+// (buffers, texture, primitive counts, target) and their order among draws like them. Anything that
+// can't wait (a surface copy, a resource the recording uses being freed) draws the frame at once, and
+// that tick is shown without blending. PSO_INTERP = frames shown per tick (default 2; 1 = off).
+typedef struct {
+    uint32_t rs[256];
+    uint32_t tss[8][32];
+    float view[16], proj[16], world[4][16], texm[8][16];
+    Viewport vp;
+    Material mat;
+    Light lights[16];
+    int light_on[16];
+    float clip[6][4];
+    Resource *tex[8], *stream0, *indices;
+    uint32_t stride0, base_vertex, vshader, pshader;
+    Surface *rt, *ds;
+    int cur_palette;
+} RState;
+enum { RC_DRAW, RC_DRAW_IDX, RC_DRAW_UP, RC_DRAW_IDX_UP, RC_CLEAR };
+typedef struct {
+    uint8_t type;
+    uint32_t a[6];
+    float z;
+    size_t voff, vlen, ioff, ilen;
+    uint32_t state;
+    uint64_t key;
+    int match;
+} RCmd;
+typedef struct {
+    RCmd *cmd; int ncmd, capcmd;
+    RState *st; int nst, capst;
+    uint8_t *data; size_t ndata, capdata;
+    int immediate, valid;
+} RFrame;
+static RFrame rf[2];
+static int rcur, interp_k = -1;
+
+static int interp_frames(void) {
+    if (interp_k < 0) { const char *e = getenv("PSO_INTERP"); interp_k = e ? atoi(e) : 2; if (interp_k < 1) interp_k = 1; if (interp_k > 8) interp_k = 8;
+        fprintf(stderr, "[gl] %d frames shown per game tick\n", interp_k); }
+    return interp_k;
+}
+static int rec_active(void) { return interp_frames() > 1 && !rf[rcur].immediate; }
+
+static void st_fill(Device *d, RState *s) {
+    memset(s, 0, sizeof *s);
+    memcpy(s->rs, d->rs, sizeof s->rs); memcpy(s->tss, d->tss, sizeof s->tss);
+    memcpy(s->view, d->transforms[2], 64); memcpy(s->proj, d->transforms[3], 64);
+    memcpy(s->world, d->transforms[256], sizeof s->world); memcpy(s->texm, d->transforms[16], sizeof s->texm);
+    s->vp = d->vp; s->mat = d->mat; memcpy(s->lights, d->lights, sizeof s->lights); memcpy(s->light_on, d->light_on, sizeof s->light_on);
+    memcpy(s->clip, d->clip, sizeof s->clip); memcpy(s->tex, d->tex, sizeof s->tex);
+    s->stream0 = d->stream[0]; s->stride0 = d->stream_stride[0]; s->indices = d->indices; s->base_vertex = d->base_vertex;
+    s->vshader = d->vshader; s->pshader = d->pshader; s->rt = d->rt; s->ds = d->ds; s->cur_palette = d->cur_palette;
+}
+static void st_load(Device *d, const RState *s) {
+    memcpy(d->rs, s->rs, sizeof s->rs); memcpy(d->tss, s->tss, sizeof s->tss);
+    memcpy(d->transforms[2], s->view, 64); memcpy(d->transforms[3], s->proj, 64);
+    memcpy(d->transforms[256], s->world, sizeof s->world); memcpy(d->transforms[16], s->texm, sizeof s->texm);
+    d->vp = s->vp; d->mat = s->mat; memcpy(d->lights, s->lights, sizeof s->lights); memcpy(d->light_on, s->light_on, sizeof s->light_on);
+    memcpy(d->clip, s->clip, sizeof s->clip); memcpy(d->tex, s->tex, sizeof s->tex);
+    d->stream[0] = s->stream0; d->stream_stride[0] = s->stride0; d->indices = s->indices; d->base_vertex = s->base_vertex;
+    d->vshader = s->vshader; d->pshader = s->pshader; d->rt = s->rt; d->ds = s->ds; d->cur_palette = s->cur_palette;
+}
+
+static RCmd *rec_cmd(Device *d, int type) {
+    RFrame *f = &rf[rcur];
+    if (f->nst == f->capst) { f->capst = f->capst ? f->capst * 2 : 256; f->st = realloc(f->st, (size_t)f->capst * sizeof *f->st); }
+    st_fill(d, &f->st[f->nst]);
+    uint32_t si = (uint32_t)f->nst;
+    if (f->nst && !memcmp(&f->st[f->nst - 1], &f->st[f->nst], sizeof(RState))) si = (uint32_t)(f->nst - 1); else f->nst++;
+    if (f->ncmd == f->capcmd) { f->capcmd = f->capcmd ? f->capcmd * 2 : 1024; f->cmd = realloc(f->cmd, (size_t)f->capcmd * sizeof *f->cmd); }
+    RCmd *c = &f->cmd[f->ncmd++];
+    memset(c, 0, sizeof *c);
+    c->type = (uint8_t)type; c->state = si; c->match = -1;
+    return c;
+}
+static size_t rec_data(const void *p, size_t n) {
+    RFrame *f = &rf[rcur];
+    size_t at = (f->ndata + 15) & ~(size_t)15;
+    if (at + n > f->capdata) { while (at + n > f->capdata) f->capdata = f->capdata ? f->capdata * 2 : (1u << 20); f->data = realloc(f->data, f->capdata); }
+    memcpy(f->data + at, p, n); f->ndata = at + n;
+    return at;
+}
+
+// ---- blending
+static void lerp_mat(float *o, const float *a, const float *b, float t) {   // a = previous, b = current
+    for (int i = 0; i < 16; i++) o[i] = a[i] + (b[i] - a[i]) * t;
+    for (int r = 0; r < 3; r++) {   // keep each basis row's length (no shrinking while turning)
+        float la = sqrtf(a[r*4]*a[r*4] + a[r*4+1]*a[r*4+1] + a[r*4+2]*a[r*4+2]);
+        float lb = sqrtf(b[r*4]*b[r*4] + b[r*4+1]*b[r*4+1] + b[r*4+2]*b[r*4+2]);
+        float lo = sqrtf(o[r*4]*o[r*4] + o[r*4+1]*o[r*4+1] + o[r*4+2]*o[r*4+2]);
+        if (lo > 1e-6f) { float k = (la + (lb - la) * t) / lo; o[r*4] *= k; o[r*4+1] *= k; o[r*4+2] *= k; }
+    }
+}
+static int mat_close(const float *a, const float *b, float move) {   // small enough a change to blend?
+    if (!memcmp(a, b, 64)) return 0;   // nothing to do
+    for (int r = 0; r < 3; r++) {
+        float la = sqrtf(a[r*4]*a[r*4] + a[r*4+1]*a[r*4+1] + a[r*4+2]*a[r*4+2]);
+        float lb = sqrtf(b[r*4]*b[r*4] + b[r*4+1]*b[r*4+1] + b[r*4+2]*b[r*4+2]);
+        if (la < 1e-6f || lb < 1e-6f) return 0;
+        float dot = (a[r*4]*b[r*4] + a[r*4+1]*b[r*4+1] + a[r*4+2]*b[r*4+2]) / (la * lb);
+        if (dot < 0.5f || fabsf(la - lb) > 0.5f * la) return 0;   // turned more than 60 degrees, or rescaled: a cut
+    }
+    float dx = a[12] - b[12], dy = a[13] - b[13], dz = a[14] - b[14];
+    return dx*dx + dy*dy + dz*dz < move * move && a[3] == b[3] && a[7] == b[7] && a[11] == b[11] && a[15] == b[15];
+}
+// View matrices: blend where the camera is and which way it faces, not the raw numbers (the
+// translation row is the world origin seen from the camera, which swings a long way when it turns).
+static void view_eye(const float *v, float *e) {   // eye = -t * R^T
+    for (int j = 0; j < 3; j++) e[j] = -(v[12] * v[j * 4] + v[13] * v[j * 4 + 1] + v[14] * v[j * 4 + 2]);
+}
+static int view_close(const float *a, const float *b) {
+    if (!memcmp(a, b, 64)) return 0;
+    float ea[3], eb[3]; view_eye(a, ea); view_eye(b, eb);
+    float dx = ea[0] - eb[0], dy = ea[1] - eb[1], dz = ea[2] - eb[2];
+    if (!(dx*dx + dy*dy + dz*dz < 400.0f * 400.0f)) return 0;
+    for (int col = 0; col < 3; col++) {   // camera axes are the columns of R
+        float dot = a[col] * b[col] + a[4 + col] * b[4 + col] + a[8 + col] * b[8 + col];
+        if (dot < 0.5f) return 0;
+    }
+    return a[3] == b[3] && a[7] == b[7] && a[11] == b[11] && a[15] == b[15];
+}
+static void lerp_view(float *o, const float *a, const float *b, float t) {
+    float ea[3], eb[3], e[3]; view_eye(a, ea); view_eye(b, eb);
+    for (int j = 0; j < 3; j++) e[j] = ea[j] + (eb[j] - ea[j]) * t;
+    for (int i = 0; i < 16; i++) o[i] = a[i] + (b[i] - a[i]) * t;
+    // re-orthonormalise the camera axes (columns): normalise x and z, y = z cross x
+    float *m = o;
+    float x[3] = {m[0], m[4], m[8]}, z[3] = {m[2], m[6], m[10]};
+    float lx = sqrtf(x[0]*x[0] + x[1]*x[1] + x[2]*x[2]), lz = sqrtf(z[0]*z[0] + z[1]*z[1] + z[2]*z[2]);
+    if (lx < 1e-6f || lz < 1e-6f) { memcpy(o, b, 64); return; }
+    for (int j = 0; j < 3; j++) { x[j] /= lx; z[j] /= lz; }
+    float dxz = x[0]*z[0] + x[1]*z[1] + x[2]*z[2];
+    for (int j = 0; j < 3; j++) x[j] -= dxz * z[j];
+    lx = sqrtf(x[0]*x[0] + x[1]*x[1] + x[2]*x[2]); for (int j = 0; j < 3; j++) x[j] /= lx;
+    float y[3] = {z[1]*x[2] - z[2]*x[1], z[2]*x[0] - z[0]*x[2], z[0]*x[1] - z[1]*x[0]};
+    float ya[3] = {b[1], b[5], b[9]};   // keep the game's handedness
+    if (y[0]*ya[0] + y[1]*ya[1] + y[2]*ya[2] < 0) for (int j = 0; j < 3; j++) y[j] = -y[j];
+    for (int r = 0; r < 3; r++) { m[r*4] = x[r]; m[r*4+1] = y[r]; m[r*4+2] = z[r]; }
+    for (int j = 0; j < 3; j++) m[12 + j] = -(e[0] * m[j] + e[1] * m[4 + j] + e[2] * m[8 + j]);   // t = -e * R
+}
+static uint64_t mix64(uint64_t h, uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); return h * 0xff51afd7ed558ccdull; }
+static uint64_t cmd_base_key(const RFrame *f, const RCmd *c) {
+    const RState *s = &f->st[c->state];
+    uint64_t h = mix64(c->type, (uint64_t)(uintptr_t)s->rt);
+    for (int i = 0; i < 5; i++) h = mix64(h, c->a[i]);
+    h = mix64(h, c->vlen); h = mix64(h, c->ilen);
+    h = mix64(h, s->vshader); h = mix64(h, (uintptr_t)s->tex[0]);
+    if (c->type == RC_DRAW || c->type == RC_DRAW_IDX) { h = mix64(h, (uintptr_t)s->stream0); h = mix64(h, (uintptr_t)s->indices); h = mix64(h, s->base_vertex); }
+    return h ? h : 1;
+}
+#define KT_BITS 15
+static uint64_t kt_key[1 << KT_BITS]; static int kt_val[1 << KT_BITS];
+static void kt_clear(void) { memset(kt_key, 0, sizeof kt_key); }
+static int *kt_slot(uint64_t k, int add) {
+    uint32_t i = (uint32_t)(k >> 20) & ((1u << KT_BITS) - 1);
+    for (int n = 0; n < (1 << KT_BITS); n++, i = (i + 1) & ((1u << KT_BITS) - 1)) {
+        if (kt_key[i] == k) return &kt_val[i];
+        if (!kt_key[i]) { if (!add) return NULL; kt_key[i] = k; kt_val[i] = 0; return &kt_val[i]; }
+    }
+    return NULL;
+}
+static void key_frame(RFrame *f) {   // full key = base key + how many draws like it came before
+    kt_clear();
+    for (int i = 0; i < f->ncmd; i++) {
+        uint64_t b = cmd_base_key(f, &f->cmd[i]);
+        int *n = kt_slot(b, 1);
+        f->cmd[i].key = mix64(b, n ? (uint64_t)(*n)++ : (uint64_t)i);
+        if (!f->cmd[i].key) f->cmd[i].key = 1;
+    }
+}
+static void match_frames(RFrame *cur, RFrame *prev) {
+    key_frame(prev); key_frame(cur);
+    kt_clear();
+    for (int i = 0; i < prev->ncmd; i++) { int *v = kt_slot(prev->cmd[i].key, 1); if (v) *v = i; }
+    for (int i = 0; i < cur->ncmd; i++) { int *v = kt_slot(cur->cmd[i].key, 0); cur->cmd[i].match = v ? *v : -1; }
+}
+// Blend vertex positions of a user-memory draw; NULL if the vertices can't be blended.
+static const uint8_t *blend_verts(const RFrame *cur, const RCmd *c, const RFrame *prev, const RCmd *p, float t, int rhw) {
+    static uint8_t *buf; static size_t cap;
+    uint32_t stride = c->type == RC_DRAW_UP ? c->a[3] : c->a[5];
+    uint32_t pstride = p->type == RC_DRAW_UP ? p->a[3] : p->a[5];
+    if (stride < 12 || stride != pstride || c->vlen != p->vlen || !c->vlen) return NULL;
+    const uint8_t *a = prev->data + p->voff, *b = cur->data + c->voff;
+    if (!memcmp(a, b, c->vlen)) return NULL;
+    size_t n = c->vlen / stride;
+    float lim = rhw ? 48.0f : 150.0f, lim2 = lim * lim;
+    for (size_t i = 0; i < n; i++) {
+        float pa[3], pb[3]; memcpy(pa, a + i * stride, 12); memcpy(pb, b + i * stride, 12);
+        float dx = pa[0] - pb[0], dy = pa[1] - pb[1], dz = rhw ? 0 : pa[2] - pb[2];
+        if (!(dx*dx + dy*dy + dz*dz < lim2)) return NULL;
+    }
+    if (c->vlen > cap) { cap = c->vlen * 2; buf = realloc(buf, cap); }
+    memcpy(buf, b, c->vlen);
+    for (size_t i = 0; i < n; i++) {
+        float pa[3], pb[3], o[3]; memcpy(pa, a + i * stride, 12); memcpy(pb, b + i * stride, 12);
+        for (int k = 0; k < 3; k++) o[k] = pa[k] + (pb[k] - pa[k]) * t;
+        memcpy(buf + i * stride, o, 12);
+    }
+    return buf;
+}
+
+static void replay(Device *d, RFrame *f, RFrame *prev, float t) {
+    RState live; st_fill(d, &live);
+    replay_t = t;
+    for (int i = 0; i < f->ncmd; i++) {
+        RCmd *c = &f->cmd[i];
+        const RState *s = &f->st[c->state];
+        st_load(d, s);
+        const RCmd *p = prev && c->match >= 0 ? &prev->cmd[c->match] : NULL;
+        const RState *ps = p ? &prev->st[p->state] : NULL;
+        int rhw = (s->vshader & FVF_POSMASK) == FVF_XYZRHW;
+        tilt_ref = NULL;
+        if (prev) { ist_cmds++; if (p) ist_match++; }
+        if (p && !rhw && memcmp(ps->view, s->view, 64)) { if (view_close(ps->view, s->view)) ist_vblend++; else ist_vcut++; }
+        if (p && !rhw) {
+            if (view_close(ps->view, s->view)) { lerp_view(d->transforms[2], ps->view, s->view, t); tilt_ref = s->view; }
+            for (int w = 0; w < 4; w++)
+                if (mat_close(ps->world[w], s->world[w], 400)) lerp_mat(d->transforms[256 + w], ps->world[w], s->world[w], t);
+        }
+        const uint8_t *vd = f->data + c->voff;
+        if (p && (c->type == RC_DRAW_UP || c->type == RC_DRAW_IDX_UP) && p->type == c->type) {
+            const uint8_t *bv = blend_verts(f, c, prev, p, t, rhw);
+            if (bv) vd = bv;
+        }
+        switch (c->type) {
+        case RC_DRAW: x_draw(d, c->a[0], c->a[1], c->a[2]); break;
+        case RC_DRAW_IDX: x_draw_indexed(d, c->a[0], c->a[1], c->a[2], c->a[3], c->a[4]); break;
+        case RC_DRAW_UP: x_draw_up(d, c->a[0], c->a[1], vd, c->a[3]); break;
+        case RC_DRAW_IDX_UP: x_draw_indexed_up(d, c->a[0], c->a[1], c->a[2], c->a[3], f->data + c->ioff, c->a[4], vd, c->a[5]); break;
+        case RC_CLEAR: x_clear(d, c->a[0], c->vlen ? (const int32_t *)(f->data + c->voff) : NULL, c->a[2], c->a[3], c->z, c->a[4]); break;
+        }
+    }
+    tilt_ref = NULL; replay_t = 1;
+    st_load(d, &live);
+}
+static void interp_flush(Device *d) {   // draw what was recorded now; the rest of this tick draws directly
+    RFrame *f = &rf[rcur];
+    if (!rec_active()) return;
+    replay(d, f, NULL, 1);
+    f->immediate = 1;
+}
+// A resource or surface is going away: no recorded draw may use it afterwards.
+void gl_interp_forget(void *p) {
+    if (!g_dev || !p) return;
+    for (int k = 0; k < 2; k++) {
+        RFrame *f = &rf[k];
+        int used = 0;
+        for (int i = 0; i < f->nst && !used; i++) {
+            const RState *s = &f->st[i];
+            if (s->stream0 == p || s->indices == p || (void *)s->rt == p || (void *)s->ds == p) used = 1;
+            for (int t = 0; t < 8; t++) if (s->tex[t] == p) used = 1;
+            if (s->rt && s->rt->own == p) used = 1;
+        }
+        if (!used) continue;
+        if (k == rcur && on_gl_thread() && rec_active()) interp_flush(g_dev);
+        if (k != rcur) f->valid = 0;
+        f->nst = 0; f->ncmd = 0; f->ndata = 0;   // its draws are done (or no longer needed)
+    }
+}
+void gl_interp_reset(void) { for (int k = 0; k < 2; k++) { rf[k].ncmd = rf[k].nst = 0; rf[k].ndata = 0; rf[k].valid = 0; rf[k].immediate = 0; } }
+
+// ---- the back end's entry points
+void gl_draw(Device *d, uint32_t prim, uint32_t start, uint32_t count) {
+    if (!on_gl_thread()) return;
+    if (!rec_active()) { x_draw(d, prim, start, count); return; }
+    RCmd *c = rec_cmd(d, RC_DRAW); c->a[0] = prim; c->a[1] = start; c->a[2] = count;
+}
+void gl_draw_indexed(Device *d, uint32_t prim, uint32_t min_index, uint32_t num_vertices, uint32_t start_index, uint32_t count) {
+    if (!on_gl_thread()) return;
+    if (!rec_active()) { x_draw_indexed(d, prim, min_index, num_vertices, start_index, count); return; }
+    RCmd *c = rec_cmd(d, RC_DRAW_IDX); c->a[0] = prim; c->a[1] = min_index; c->a[2] = num_vertices; c->a[3] = start_index; c->a[4] = count;
+}
+void gl_draw_up(Device *d, uint32_t prim, uint32_t count, uint32_t data, uint32_t stride) {
+    if (on_gl_thread() && count) {
+        if (!rec_active()) x_draw_up(d, prim, count, G + data, stride);
+        else {
+            size_t n = (size_t)prim_verts(prim, count) * stride;
+            RCmd *c = rec_cmd(d, RC_DRAW_UP); c->a[0] = prim; c->a[1] = count; c->a[3] = stride;
+            c->voff = rec_data(G + data, n); c->vlen = n;
+        }
+    }
+    d->stream[0] = NULL; d->stream_stride[0] = 0;   // D3D8 resets stream 0 after *UP draws
+}
+void gl_draw_indexed_up(Device *d, uint32_t prim, uint32_t min_index, uint32_t num_vertices, uint32_t count,
+                        uint32_t idata, uint32_t ifmt, uint32_t vdata, uint32_t stride) {
+    if (on_gl_thread() && count) {
+        if (!rec_active()) x_draw_indexed_up(d, prim, min_index, num_vertices, count, G + idata, ifmt, G + vdata, stride);
+        else {
+            GLsizei n; gl_prim(prim, count, &n);
+            size_t vn = (size_t)(min_index + num_vertices) * stride, in = (size_t)n * (ifmt == FMT_INDEX32 ? 4 : 2);
+            RCmd *c = rec_cmd(d, RC_DRAW_IDX_UP); c->a[0] = prim; c->a[1] = min_index; c->a[2] = num_vertices; c->a[3] = count; c->a[4] = ifmt; c->a[5] = stride;
+            c->voff = rec_data(G + vdata, vn); c->vlen = vn; c->ioff = rec_data(G + idata, in); c->ilen = in;
+        }
+    }
+    d->stream[0] = NULL; d->indices = NULL;
+}
+void gl_clear(Device *d, uint32_t count, uint32_t rects, uint32_t flags, uint32_t color, float z, uint32_t stencil) {
+    if (!on_gl_thread()) return;
+    int32_t tmp[4 * 64];
+    uint32_t n = count && rects ? (count > 64 ? 64 : count) : 0;
+    for (uint32_t i = 0; i < 4 * n; i++) tmp[i] = (int32_t)LD32(rects + 4 * i);
+    if (!rec_active()) { x_clear(d, n, n ? tmp : NULL, flags, color, z, stencil); return; }
+    RCmd *c = rec_cmd(d, RC_CLEAR); c->a[0] = n; c->a[2] = flags; c->a[3] = color; c->a[4] = stencil; c->z = z;
+    if (n) { c->voff = rec_data(tmp, 16 * n); c->vlen = 16 * n; }
+}
+void gl_present(Device *d) {
+    if (!on_gl_thread()) return;
+    RFrame *f = &rf[rcur], *prev = &rf[rcur ^ 1];
+    int k = interp_frames();
+    if (k > 1 && !f->immediate) {
+        if (prev->valid && f->ncmd) {
+            match_frames(f, prev);
+            for (int i = 1; i < k; i++) { replay(d, f, prev, (float)i / (float)k); x_present(d); }
+        }
+        replay(d, f, NULL, 1);
+        x_present(d);
+        f->valid = 1;
+    } else {
+        x_present(d);
+        f->valid = 0;
+    }
+    pitch_shown = cam_pitch;
+    rcur ^= 1;
+    RFrame *n = &rf[rcur];
+    n->ncmd = n->nst = 0; n->ndata = 0; n->immediate = 0; n->valid = 0;
 }

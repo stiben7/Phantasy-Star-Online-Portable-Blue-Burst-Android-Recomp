@@ -60,3 +60,10 @@ The game renders at the screen's native resolution (1920x1080 on a 16:9 device),
 `PSO_FPS=n` overrides the game's frame limiter, but the game logic runs one step per frame, so anything
 other than 30 changes game speed; it is a test switch, not a 60 fps mode.
 `files/log_prev.txt` keeps the previous run's log.
+
+## Frame rate
+
+The game itself ticks at 30 Hz. The port shows 60 frames per second by recording each tick's draws
+and drawing an extra frame between two ticks, with the camera and every object's position, rotation
+and moving vertices blended halfway. Camera cuts and objects that jump are not blended. This adds
+about half a tick (17 ms) of delay. `PSO_INTERP` sets the frames shown per tick (default 2, 1 = off).

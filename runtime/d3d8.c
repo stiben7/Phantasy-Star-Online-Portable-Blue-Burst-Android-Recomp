@@ -53,7 +53,9 @@ static Resource *res_new(int type, ComClass *cls) {
     r->guest = com_new(cls, r);
     return r;
 }
+void gl_interp_forget(void *p);
 static void res_destroy(Resource *r) {
+    gl_interp_forget(r);
     for (int f = 0; f < 6; f++)
         for (int l = 0; l < 16; l++)
             if (r->surf[f][l]) { Surface *s = com_host(r->surf[f][l]); com_free(r->surf[f][l]); free(s); }
@@ -219,6 +221,7 @@ static void surf_Release(Cpu *c) {
     if (s->parent) {
         if (--s->parent->refs == 0) res_destroy(s->parent);
     } else if (n == 0 && s != g_dev->backbuffer && s != g_dev->autodepth) {
+        gl_interp_forget(s); if (s->own) gl_interp_forget(s->own);
         if (s->own) { gl_release_resource(s->own); if (s->own->mem) guest_free(s->own->mem); free(s->own); }
         if (g_dev->rt == s) g_dev->rt = g_dev->backbuffer;
         if (g_dev->ds == s) g_dev->ds = NULL;
@@ -449,8 +452,10 @@ static void dev_GetDisplayMode(Cpu *c) {
 static void dev_GetCreationParameters(Cpu *c) { DEV; uint32_t p = ARG(1); ST32(p, 0); ST32(p + 4, 1); ST32(p + 8, d->hwnd); ST32(p + 12, 0x40); RET(S_OK); }
 static int cursor_shown;
 static void dev_ShowCursor(Cpu *c) { int prev = cursor_shown; cursor_shown = ARG(1) != 0; RET((uint32_t)prev); }
+void gl_interp_reset(void);
 static void dev_Reset(Cpu *c) {
     DEV;
+    gl_interp_reset();
     read_pp(d, ARG(1));
     gl_release_resource(d->backbuffer->own);
     if (d->autodepth) gl_release_resource(d->autodepth->own);

@@ -154,7 +154,7 @@ static void imp_CreateEventA(Cpu *c) {
     W32(EAX, h);
 }
 static void imp_OpenEventA(Cpu *c) { uint32_t h = find_named(OBJ_EVENT, GSTR(ARG(2))); if (!h) set_last_error(c, 2); W32(EAX, h); }
-static void set_event(uint32_t h, int v) {
+void set_event(uint32_t h, int v) {
     Obj *o = handle_get(h);
     pthread_mutex_lock(&wait_lock);
     if (o) o->signaled = v;

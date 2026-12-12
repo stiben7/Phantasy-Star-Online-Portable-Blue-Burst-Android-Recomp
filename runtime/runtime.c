@@ -34,8 +34,8 @@ static const struct { const char *name; int nargs; } sigs[] = {
 #include "win32_sigs.inc"
 #undef SIG
 };
-extern const ImportDef seh_imports[], win32_imports[], kernel_imports[], mem_imports[], file_imports[], misc_imports[], user_imports[], d3d8_imports[], dinput_imports[], winsock_imports[];
-static const ImportDef *const import_tables[] = {seh_imports, win32_imports, kernel_imports, mem_imports, file_imports, misc_imports, user_imports, d3d8_imports, dinput_imports, winsock_imports};
+extern const ImportDef seh_imports[], win32_imports[], kernel_imports[], mem_imports[], file_imports[], misc_imports[], user_imports[], d3d8_imports[], dinput_imports[], winsock_imports[], dsound_imports[];
+static const ImportDef *const import_tables[] = {seh_imports, win32_imports, kernel_imports, mem_imports, file_imports, misc_imports, user_imports, d3d8_imports, dinput_imports, winsock_imports, dsound_imports};
 typedef struct { char name[160]; HostFn fn; int nargs, known, warned; } ImportSlot;
 static ImportSlot slots[2048];
 static int nimports;

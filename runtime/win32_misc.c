@@ -85,15 +85,7 @@ static void imp_inet_addr(Cpu *c) {
     W32(EAX, a | b << 8 | d << 16 | e << 24);
 }
 
-// ---- DirectSound: no device yet (sound is a later milestone) ----------------------------------
-static void imp_DirectSoundCreate(Cpu *c) {
-    fprintf(stderr, "[dsound] DirectSoundCreate -> DSERR_NODRIVER (no sound yet)\n");
-    if (ARG(1)) ST32(ARG(1), 0);
-    W32(EAX, 0x88780078u);
-}
-
 const ImportDef misc_imports[] = {
-    {"DSOUND.DLL!DirectSoundCreate", 3, imp_DirectSoundCreate},
     {"USER32.DLL!wsprintfA", -1, imp_wsprintfA},
     {"ADVAPI32.DLL!CryptAcquireContextA", 5, imp_CryptAcquireContextA},
     {"ADVAPI32.DLL!CryptCreateHash", 5, crypt_fail},

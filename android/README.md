@@ -19,7 +19,9 @@ version of Ephinea's "Analog Camera Control"; `PSO_CAM_INVERT=1` reverses it); t
 recentre button still works. `PSO_PAD=0` turns this off; the pad then
 types keys instead (A = Enter, B = Escape, X/Y/R1 = Z/X/C, L1 = Ctrl, R2 = Shift, L2 = Space,
 d-pad / stick = arrows; override with `files/game/keymap.txt`, lines
-`<android keycode> <DIK hex> <VK hex>`). Touch = mouse.
+`<android keycode> <DIK hex> <VK hex>`). Touch = mouse. Up/down on the right stick tilts the camera over or under the character
+(`PSO_CAM_INVERT_Y=1` flips it). The tilt is applied to the drawn view only, so name tags
+and other 2D markers keep the game's untilted placement.
 
 ## Server
 

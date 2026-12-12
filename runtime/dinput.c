@@ -8,6 +8,7 @@
 #include <string.h>
 #include <math.h>
 #include "imports.h"
+#include "win32_kernel.h"
 
 uint8_t di_keys[256];                         // DIK_* scan codes, 0x80 = down
 uint8_t di_keys_latch[256];                   // pressed since the last poll (a tap shorter than a frame)
@@ -256,12 +257,25 @@ const ImportDef dinput_imports[] = {
 // turns it. The active camera object is *0xa48a54 (class vtable 0xafc590): +0x210 is the yaw it eases
 // toward and +0x194 its current yaw (integer angle, 0x10000 = full turn); both are turned each frame.
 // PSO_CAM_INVERT=1 reverses the direction; CAM_SPIN=<-1..1> fakes the stick for testing.
+float cam_pitch;   // extra up/down orbit (radians) applied to the main view at draw time (d3d8_gl.c)
 void camera_frame(void) {
-    static int init, invert; static float spin;
+    static int init, invert, invert_y; static float spin, pitch_test;
     if (!init) {
         init = 1;
         const char *s = getenv("CAM_SPIN"); spin = s ? (float)atof(s) : 0;
         s = getenv("PSO_CAM_INVERT"); invert = s && atoi(s);
+        s = getenv("PSO_CAM_INVERT_Y"); invert_y = s && atoi(s);
+        s = getenv("CAM_PITCH"); pitch_test = s ? (float)atof(s) : 0;
+    }
+    if (pitch_test) cam_pitch = pitch_test;
+    else if (di_pad_acquired) {   // right stick up/down: tilt, within limits
+        float y = di_pad_axis[4];
+        if (fabsf(y) >= 0.2f) {
+            float r = (y > 0 ? y - 0.2f : y + 0.2f) / 0.8f;
+            cam_pitch += (invert_y ? -r : r) * 0.035f;
+            if (cam_pitch < -0.35f) cam_pitch = -0.35f;
+            if (cam_pitch > 0.6f) cam_pitch = 0.6f;
+        }
     }
     if (!spin && !di_pad_acquired) return;
     float x = spin ? spin : di_pad_axis[3];
@@ -277,3 +291,4 @@ void camera_frame(void) {
     ST32(cam + 0x210, (LD32(cam + 0x210) - (uint32_t)step) & 0xFFFF);   // yaw the camera eases toward
     ST32(cam + 0x194, LD32(cam + 0x194) - (uint32_t)step);              // current yaw
 }
+

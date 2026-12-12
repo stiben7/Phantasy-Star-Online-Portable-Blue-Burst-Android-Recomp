@@ -592,6 +592,33 @@ static GLenum gl_stencil_op(uint32_t o) {
 }
 static GLenum gl_wrap(uint32_t a) { return a == 2 || a == 5 ? GL_MIRRORED_REPEAT : a == 3 ? GL_CLAMP_TO_EDGE : a == 4 ? GL_CLAMP_TO_BORDER : GL_REPEAT; }
 
+// ---- camera tilt ----------------------------------------------------------------------------
+// The right stick's up/down orbits the main camera around what it looks at (dinput.c sets
+// cam_pitch). Applied here, to the view matrix used for drawing only (the game's own copy, which it
+// may read back, is unchanged): V' = V * T(0,0,dist) * Rx(pitch) * T(0,0,-dist) in D3D row-vector
+// convention, the target being at (0,0,-dist) in this right-handed view space. Only the game's main camera view (the matrix at 0xacbf80) is tilted.
+extern float cam_pitch;
+static const float *tilted_view(const float *v, float *out) {
+    if (cam_pitch == 0) return v;
+    const float *main_view = (const float *)(G + 0xacbf80);
+    for (int i = 0; i < 16; i++) if (fabsf(v[i] - main_view[i]) > 1e-3f) return v;
+    uint32_t cam = LD32(0xa48a54);
+    if (!cam || LD32(cam) != 0xafc590u) return v;
+    float e[3], t[3];
+    memcpy(e, G + cam + 0x178, 12); memcpy(t, G + cam + 0x184, 12);
+    float dist = sqrtf((t[0] - e[0]) * (t[0] - e[0]) + (t[1] - e[1]) * (t[1] - e[1]) + (t[2] - e[2]) * (t[2] - e[2]));
+    if (!(dist > 1 && dist < 10000)) return v;
+    dist = -dist;   // Ninja's view space is right-handed: the camera looks down -z, so the target is at z = -dist
+    float c = cosf(cam_pitch), sn = sinf(cam_pitch);
+    // M = T(0,0,-dist) * Rx * T(0,0,dist): a row vector (x,y,z,1) maps to
+    // (x, y c - (z-dist) s, y s + (z-dist) c + dist, 1)
+    float m[16] = {1, 0, 0, 0,   0, c, sn, 0,   0, -sn, c, 0,   0, dist * sn, dist - dist * c, 1};
+    for (int r = 0; r < 4; r++)
+        for (int k = 0; k < 4; k++)
+            out[r * 4 + k] = v[r * 4] * m[k] + v[r * 4 + 1] * m[4 + k] + v[r * 4 + 2] * m[8 + k] + v[r * 4 + 3] * m[12 + k];
+    return out;
+}
+
 static void row_vec(const float *v, const float *m, float *o) {   // o = v * M (D3D row vectors)
     for (int j = 0; j < 4; j++) o[j] = v[0] * m[j] + v[1] * m[4 + j] + v[2] * m[8 + j] + v[3] * m[12 + j];
 }
@@ -676,9 +703,11 @@ static int bind_state(Device *d, uint32_t fvf) {
     glUseProgram(p->prog);
 
     // uniforms
+    float tv[16];
+    const float *view = tilted_view(d->transforms[2], tv);
     if (!rhw) {
         glUniformMatrix4fv(p->u_world, 4, GL_FALSE, d->transforms[256]);
-        glUniformMatrix4fv(p->u_view, 1, GL_FALSE, d->transforms[2]);
+        glUniformMatrix4fv(p->u_view, 1, GL_FALSE, view);
         glUniformMatrix4fv(p->u_proj, 1, GL_FALSE, d->transforms[3]);
     }
     float vp[4] = {(float)d->vp.x, (float)d->vp.y, (float)d->vp.w, (float)d->vp.h};
@@ -703,7 +732,7 @@ static int bind_state(Device *d, uint32_t fvf) {
             Light *L = &d->lights[i];
             memcpy(ld + 4 * n, L->diffuse, 16); memcpy(ls + 4 * n, L->specular, 16); memcpy(la + 4 * n, L->ambient, 16);
             float pw[4] = {L->pos[0], L->pos[1], L->pos[2], 1}, dw[4] = {L->dir[0], L->dir[1], L->dir[2], 0}, pv[4], dv[4];
-            row_vec(pw, d->transforms[2], pv); row_vec(dw, d->transforms[2], dv);
+            row_vec(pw, view, pv); row_vec(dw, view, dv);
             memcpy(lp + 3 * n, pv, 12); memcpy(ldir + 3 * n, dv, 12);
             latt[4 * n] = L->att0; latt[4 * n + 1] = L->att1; latt[4 * n + 2] = L->att2; latt[4 * n + 3] = L->range > 0 ? L->range : 1e30f;
             lspot[4 * n] = cosf(L->theta / 2); lspot[4 * n + 1] = cosf(L->phi / 2); lspot[4 * n + 2] = L->falloff; lspot[4 * n + 3] = 0;

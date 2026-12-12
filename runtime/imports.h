@@ -27,3 +27,4 @@ int import_is_implemented(const char *name);
 int import_known_names(const char *prefix, const char **out, int max);
 // Call guest code fn(args...) on the current thread's stack below sp; returns EAX.
 uint32_t call_guest_fn(Cpu *c, uint32_t fn, uint32_t sp, int n, const uint32_t *args);
+uint32_t import_slot_define(const char *name, int nargs, HostFn fn);

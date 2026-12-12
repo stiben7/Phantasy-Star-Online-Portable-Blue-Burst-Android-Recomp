@@ -39,6 +39,7 @@ uint32_t virtual_alloc(uint32_t addr, uint32_t size) {
 
 static void virtual_release(uint32_t addr) {
     if (addr < VA_LO || addr >= VA_HI) return;
+    if (getenv("HEAP_TRACE")) fprintf(stderr, "[heap] release %08x\n", addr);
     uint32_t g = (addr - VA_LO) / GRAN;
     pthread_mutex_lock(&va_lock);
     uint32_t n = va_len[g];
@@ -73,6 +74,7 @@ uint32_t guest_alloc(uint32_t size) {
     if (total < 16) total = 16;
     if (total >= (1u << 20)) {
         uint32_t p = virtual_alloc(0, total);
+        if (getenv("HEAP_TRACE")) fprintf(stderr, "[heap] big alloc %x -> %08x..%08x\n", size, p + 8, p + 8 + size);
         if (!p) return 0;
         ST32(p, size); ST32(p + 4, MAGIC_BIG);
         return p + 8;

@@ -34,10 +34,10 @@ static const struct { const char *name; int nargs; } sigs[] = {
 #include "win32_sigs.inc"
 #undef SIG
 };
-extern const ImportDef seh_imports[], win32_imports[], kernel_imports[], mem_imports[], file_imports[], misc_imports[], user_imports[];
-static const ImportDef *const import_tables[] = {seh_imports, win32_imports, kernel_imports, mem_imports, file_imports, misc_imports, user_imports};
+extern const ImportDef seh_imports[], win32_imports[], kernel_imports[], mem_imports[], file_imports[], misc_imports[], user_imports[], d3d8_imports[], dinput_imports[], winsock_imports[];
+static const ImportDef *const import_tables[] = {seh_imports, win32_imports, kernel_imports, mem_imports, file_imports, misc_imports, user_imports, d3d8_imports, dinput_imports, winsock_imports};
 typedef struct { char name[160]; HostFn fn; int nargs, known, warned; } ImportSlot;
-static ImportSlot slots[1024];
+static ImportSlot slots[2048];
 static int nimports;
 static pthread_mutex_t import_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -82,6 +82,16 @@ int import_known_names(const char *prefix, const char **out, int max) {
             if (!dup) out[n++] = d->name;
         }
     return n;
+}
+
+// Define a slot with an explicit host function (COM methods). fn may be NULL (aborts when called).
+uint32_t import_slot_define(const char *name, int nargs, HostFn fn) {
+    uint32_t a = import_slot_addr(name);
+    pthread_mutex_lock(&import_lock);
+    ImportSlot *s = &slots[(a - IMPORT_BASE) / 16];
+    s->nargs = nargs; s->fn = fn; s->known = fn != NULL;
+    pthread_mutex_unlock(&import_lock);
+    return a;
 }
 
 int import_is_implemented(const char *name) {
@@ -140,7 +150,22 @@ int guest_load_pe(const char *path) {
         for (uint32_t k = 0; LD32(base + ilt + 4 * k); k++) {
             uint32_t e = LD32(base + ilt + 4 * k);
             char name[160];
-            if (e & 0x80000000u) snprintf(name, sizeof name, "%s!#%u", dll, e & 0xFFFF);
+            if (e & 0x80000000u) {
+                // ordinal imports, named so they match the export names
+                static const struct { uint16_t ord; const char *name; } wsock[] = {
+                    {1, "accept"}, {2, "bind"}, {3, "closesocket"}, {4, "connect"}, {5, "getpeername"}, {6, "getsockname"},
+                    {7, "getsockopt"}, {8, "htonl"}, {9, "htons"}, {10, "inet_addr"}, {11, "inet_ntoa"}, {12, "ioctlsocket"},
+                    {13, "listen"}, {14, "ntohl"}, {15, "ntohs"}, {16, "recv"}, {17, "recvfrom"}, {18, "select"}, {19, "send"},
+                    {20, "sendto"}, {21, "setsockopt"}, {22, "shutdown"}, {23, "socket"}, {51, "gethostbyaddr"},
+                    {52, "gethostbyname"}, {57, "gethostname"}, {111, "WSAGetLastError"}, {112, "WSASetLastError"},
+                    {115, "WSAStartup"}, {116, "WSACleanup"}, {151, "__WSAFDIsSet"}};
+                uint32_t ord = e & 0xFFFF;
+                snprintf(name, sizeof name, "%s!#%u", dll, ord);
+                if (!strcmp(dll, "DSOUND.DLL") && ord == 1) snprintf(name, sizeof name, "DSOUND.DLL!DirectSoundCreate");
+                if (!strcmp(dll, "WSOCK32.DLL") || !strcmp(dll, "WS2_32.DLL"))
+                    for (unsigned w = 0; w < sizeof wsock / sizeof *wsock; w++)
+                        if (wsock[w].ord == ord) snprintf(name, sizeof name, "%s!%s", dll, wsock[w].name);
+            }
             else snprintf(name, sizeof name, "%s!%s", dll, (char *)G + base + e + 2);
             ST32(base + iat + 4 * k, import_slot_addr(name));
         }

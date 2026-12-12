@@ -481,7 +481,9 @@ void input_key(int dik, int vk, int ch, int down) {
         pthread_mutex_unlock(&qlock);
     }
 }
+void mem_dump_check(void);
 void input_frame(void) {   // called once per Present
+    mem_dump_check();
     text_input_frame();
     pointer_frame();
     uint32_t h = main_hwnd();

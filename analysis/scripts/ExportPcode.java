@@ -78,13 +78,14 @@ public class ExportPcode extends GhidraScript {
                 units.add(new Object[]{f.getEntryPoint(), f.getName(), f.getBody()});
             }
         }
+        for (Object[] u : units) claimed.add((AddressSetView) u[2]);
         for (Object[] u : units) {
             Address e = (Address) u[0]; have.add(e.getOffset());
             List<Address> extra = attach.get(e.getOffset());
             if (extra != null) {
                 AddressSet body = new AddressSet((AddressSetView) u[2]);
                 for (Address x : extra) body.add(flowSet(listing, x, body));
-                u[2] = body;
+                u[2] = body; claimed.add(body);
             }
         }
         if (entries.isEmpty()) {
@@ -99,6 +100,7 @@ public class ExportPcode extends GhidraScript {
                 AddressSet body = flowSet(listing, x, new AddressSet());
                 if (body.isEmpty()) continue;
                 units.add(new Object[]{x, String.format("EXTRA_%08x", x.getOffset()), body});
+                claimed.add(body);
                 collectCalls(listing, body, fm, work);
                 added++;
             }
@@ -147,17 +149,23 @@ public class ExportPcode extends GhidraScript {
         }
     }
 
-    // Is any decoding overlapping [x, x+16) part of a function Ghidra itself defined?
-    boolean inKnownFunction(Listing listing, Address x) {
+    // Length of the instruction at x, decoded without touching the listing (0 if invalid).
+    int insnLength(Address x) {
+        try {
+            ghidra.app.util.PseudoInstruction pi = new ghidra.app.util.PseudoDisassembler(currentProgram).disassemble(x);
+            return pi == null ? 0 : pi.getLength();
+        } catch (Exception e) { return 0; }
+    }
+    // Is a decoding overlapping [x, x+len) an instruction of a function Ghidra itself defined?
+    boolean inKnownFunction(Listing listing, Address x, int len) {
         FunctionManager fm = currentProgram.getFunctionManager();
-        CodeUnit cu = listing.getCodeUnitContaining(x);
-        if (cu instanceof Instruction && fm.getFunctionContaining(cu.getMinAddress()) != null) return true;
-        for (int k = 0; k < 16; k++) {
-            Instruction o = listing.getInstructionAt(x.add(k));
-            if (o != null && fm.getFunctionContaining(o.getMinAddress()) != null) return true;
+        for (int k = 0; k < len; k++) {
+            CodeUnit o = listing.getCodeUnitContaining(x.add(k));
+            if (o instanceof Instruction && (fm.getFunctionContaining(o.getMinAddress()) != null || claimed.contains(o.getMinAddress()))) return true;
         }
         return false;
     }
+    AddressSet claimed = new AddressSet();   // bodies of every unit collected so far: never cleared
     // Code reachable from start by jumps and fall-through (not calls), stopping at stop.
     AddressSet flowSet(Listing listing, Address start, AddressSetView stop) {
         AddressSet s = new AddressSet();
@@ -169,16 +177,17 @@ public class ExportPcode extends GhidraScript {
             if (ins == null) {
                 new DisassembleCommand(x, null, true).applyTo(currentProgram);
                 ins = listing.getInstructionAt(x);
-                if (ins == null && !x.equals(start) && !inKnownFunction(listing, x)) {
-                    // Reached by real flow (fall-through or a branch) but overlapped by a stale
+                int need = ins == null ? insnLength(x) : 0;
+                if (ins == null && need > 0 && !inKnownFunction(listing, x, need)) {
+                    // An entry or real flow (fall-through, branch) overlapped by a stale
                     // decoding that starts mid-instruction (e.g. a false code pointer): real flow wins.
                     // The project is opened read-only, so this only affects this export.
+                    // (instructions or defined data, e.g. an immediate operand typed as a pointer)
                     CodeUnit cu = listing.getCodeUnitContaining(x);
-                    if (cu != null && cu.getMinAddress().compareTo(x) < 0) listing.clearCodeUnits(cu.getMinAddress(), cu.getMaxAddress(), false);
-                    for (int k = 0; k < 16; k++) {
-                        Instruction o = listing.getInstructionAt(x.add(k));
-                        if (o != null) listing.clearCodeUnits(o.getMinAddress(), o.getMaxAddress(), false);
-                    }
+                    Address from = cu != null && cu.getMinAddress().compareTo(x) < 0 ? cu.getMinAddress() : x;
+                    CodeUnit last = listing.getCodeUnitContaining(x.add(need - 1));
+                    Address to = last != null && last.getMaxAddress().compareTo(x.add(need - 1)) > 0 ? last.getMaxAddress() : x.add(need - 1);
+                    listing.clearCodeUnits(from, to, false);
                     new DisassembleCommand(x, null, true).applyTo(currentProgram);
                     ins = listing.getInstructionAt(x);
                     if (ins != null) println("re-decoded " + x + " over a conflicting decoding");

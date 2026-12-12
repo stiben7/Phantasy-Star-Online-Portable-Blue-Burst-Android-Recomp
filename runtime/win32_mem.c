@@ -177,3 +177,28 @@ const ImportDef mem_imports[] = {
     {"KERNEL32.DLL!IsBadCodePtr", 1, imp_IsBadCodePtr},
     {0, 0, 0},
 };
+
+// ---- debug: memory snapshot ---------------------------------------------------------------
+// With MEM_DUMP set, creating <host_root>/dumpreq makes the next frame write memdump.bin:
+// records {u32 addr, u32 len, bytes} for the image's data sections and every used heap block
+// under 1 MB. For finding game variables by comparing snapshots.
+#include <sys/stat.h>
+#include "win32_kernel.h"
+static void dump_range(FILE *f, uint32_t a, uint32_t n) { fwrite(&a, 4, 1, f); fwrite(&n, 4, 1, f); fwrite(G + a, 1, n, f); }
+void mem_dump_check(void) {
+    static int on = -1; static unsigned tick;
+    if (on < 0) on = getenv("MEM_DUMP") != NULL;
+    if (!on || (tick++ % 15)) return;
+    char req[1100], out[1100]; struct stat st;
+    snprintf(req, sizeof req, "%s/dumpreq", host_root);
+    if (stat(req, &st) != 0) return;
+    remove(req);
+    snprintf(out, sizeof out, "%s/memdump.bin", host_root);
+    FILE *f = fopen(out, "wb"); if (!f) return;
+    dump_range(f, 0x8F8000, 0x268000);   // .data .. end of image
+    pthread_mutex_lock(&va_lock);
+    for (uint32_t i = 0; i < NGRAN; i++) if (va_len[i] && (va_len[i] < 16 || va_len[i] == ARENA / GRAN)) dump_range(f, VA_LO + i * GRAN, va_len[i] * GRAN);
+    pthread_mutex_unlock(&va_lock);
+    long sz = ftell(f); fclose(f);
+    fprintf(stderr, "[memdump] wrote %ld bytes\n", sz);
+}

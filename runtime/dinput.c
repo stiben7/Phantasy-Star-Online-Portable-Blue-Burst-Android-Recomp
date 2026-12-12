@@ -158,7 +158,8 @@ static void dev_GetDeviceState(Cpu *c) {
     { static unsigned k; if (getenv("DI_TRACE") && (k++ % 300) == 0) fprintf(stderr, "[dinput] GetDeviceState %s %u bytes (call %u)\n", d->kind == DEV_KEYBOARD ? "keyboard" : "mouse", n, k); }
     memset(G + p, 0, n);
     if (d->kind == DEV_PAD) {
-        if (!di_pad_acquired) { di_pad_acquired = 1; fprintf(stderr, "[dinput] gamepad in use (polled)\n"); }
+        if (!di_pad_acquired) { di_pad_acquired = 1; fprintf(stderr, "[dinput] gamepad in use (polled from %08x, buffer %08x, %u bytes)\n", LD32(R32(ESP)), p, n); }
+        { static unsigned k; if (getenv("DI_TRACE") && (k++ % 300) == 0) fprintf(stderr, "[dinput] pad axis map %u %u %u %u\n", LD32(0xadcd90), LD32(0xadcd94), LD32(0xadcd98), LD32(0xadcd9c)); }
         pad_state(d, p, n); RET(DI_OK);
     }
     if (d->kind == DEV_KEYBOARD) {

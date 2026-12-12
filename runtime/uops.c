@@ -141,6 +141,6 @@ uint32_t U_cpuid(Cpu *c, uint32_t leaf) {
 }
 
 // Port I/O only appears in data that Ghidra disassembled as code; it is never really executed.
-void U_out(Cpu *c, uint8_t port, uint16_t v) { fprintf(stderr, "guest OUT instruction at eip %08x\n", R32(0x284)); }
+void U_out(Cpu *c, uint16_t port, uint8_t v) { fprintf(stderr, "guest OUT instruction at eip %08x\n", R32(0x284)); }
 u128 U_rcpss(Cpu *c, u128 a, u128 b) { float f[4]; for (int i = 0; i < 4; i++) f[i] = l4(a, i); f[0] = 1.0f / l4(b, 0); return pk4(f); }
 u128 U_rsqrtss(Cpu *c, u128 a, u128 b) { float f[4]; for (int i = 0; i < 4; i++) f[i] = l4(a, i); f[0] = 1.0f / sqrtf(l4(b, 0)); return pk4(f); }

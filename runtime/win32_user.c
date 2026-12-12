@@ -3,7 +3,9 @@
 // DispatchMessage). The message queue is fed by the platform layer (input) through post_message.
 // GDI text drawing is a stub for now: the game renders glyphs through ExtTextOutW into a DIB.
 #include "win32_kernel.h"
+#include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -181,31 +183,158 @@ static void ret0(Cpu *c) { W32(EAX, 0); }
 static void ret1(Cpu *c) { W32(EAX, 1); }
 static void imp_ImmGetConversionStatus(Cpu *c) { if (ARG(1)) ST32(ARG(1), 0); if (ARG(2)) ST32(ARG(2), 0); W32(EAX, 1); }
 
-// ---- gdi32 (objects only; text drawing not implemented yet) ----------------------------------
-static uint32_t gdi_next = 0x00200000;
-static void gdi_new(Cpu *c) { W32(EAX, gdi_next += 4); }
+// ---- gdi32: memory DCs, DIB sections and fonts; text through the host rasterizer --------------
+// The game draws one character at a time into a 32bpp DIB (white on black, top-left aligned) and
+// copies the rows into its glyph textures.
+#include "text_raster.h"
+int (*text_measure)(const FontDesc *f, const uint16_t *s, int n, int *cell_h);
+void (*text_draw)(const FontDesc *f, const uint16_t *s, int n, uint8_t *alpha, int bw, int bh, int x, int y);
+
+enum { GDI_FREE, GDI_DC, GDI_BITMAP, GDI_FONT, GDI_STOCK, NGDI = 256 };
+typedef struct {
+    int type;
+    uint32_t bitmap, font, text, bk, align, bkmode;   // DC
+    uint32_t bits, stride; int32_t w, h, bpp;          // bitmap (h > 0 = bottom-up)
+    FontDesc fd;                                       // font
+} GdiObj;
+static GdiObj gdi[NGDI];
+static pthread_mutex_t gdi_lock = PTHREAD_MUTEX_INITIALIZER;
+#define GDI_BASE 0x00200000u
+static uint32_t gdi_alloc(int type) {
+    pthread_mutex_lock(&gdi_lock);
+    for (int i = 1; i < NGDI; i++) if (!gdi[i].type) {
+        memset(&gdi[i], 0, sizeof gdi[i]); gdi[i].type = type;
+        pthread_mutex_unlock(&gdi_lock);
+        return GDI_BASE + 4u * (uint32_t)i;
+    }
+    pthread_mutex_unlock(&gdi_lock);
+    fprintf(stderr, "[gdi] out of objects\n");
+    return 0;
+}
+static GdiObj *gobj(uint32_t h, int type) {
+    uint32_t i = (h - GDI_BASE) / 4;
+    if (h < GDI_BASE || i >= NGDI || (h & 3) || gdi[i].type != type) return NULL;
+    return &gdi[i];
+}
+static void imp_CreateCompatibleDC(Cpu *c) {
+    uint32_t h = gdi_alloc(GDI_DC); GdiObj *d = gobj(h, GDI_DC);
+    if (d) { d->bkmode = 2; d->bk = 0xFFFFFF; d->text = 0; }   // OPAQUE, white background, black text
+    W32(EAX, h);
+}
+static void imp_DeleteObject(Cpu *c) {
+    uint32_t i = (ARG(0) - GDI_BASE) / 4;
+    if (ARG(0) >= GDI_BASE && i < NGDI && gdi[i].type != GDI_STOCK) {
+        if (gdi[i].type == GDI_BITMAP && gdi[i].bits) guest_free(gdi[i].bits);
+        gdi[i].type = GDI_FREE;
+    }
+    W32(EAX, 1);
+}
+static void imp_GetStockObject(Cpu *c) {
+    static uint32_t stock[32];
+    uint32_t k = ARG(0) & 31;
+    if (!stock[k]) {
+        stock[k] = gdi_alloc(GDI_STOCK);
+    }
+    W32(EAX, stock[k]);
+}
 static void imp_CreateDIBSection(Cpu *c) {   // (hdc, BITMAPINFO*, usage, void **bits, hSection, offset)
     uint32_t bi = ARG(1);
     int32_t w = (int32_t)LD32(bi + 4), h = (int32_t)LD32(bi + 8);
-    uint32_t bpp = LD16(bi + 14);
-    uint32_t stride = (((uint32_t)(w < 0 ? -w : w) * bpp + 31) / 32) * 4;
+    int32_t bpp = LD16(bi + 14);
+    uint32_t stride = (((uint32_t)(w < 0 ? -w : w) * (uint32_t)bpp + 31) / 32) * 4;
     uint32_t size = stride * (uint32_t)(h < 0 ? -h : h);
-    uint32_t mem = virtual_alloc(0, size ? size : 1);
+    uint32_t mem = guest_alloc(size ? size : 1);
     if (ARG(3)) ST32(ARG(3), mem);
-    fprintf(stderr, "[gdi] CreateDIBSection %dx%d %ubpp -> %08x\n", w, h, bpp, mem);
-    gdi_new(c);
+    uint32_t hb = gdi_alloc(GDI_BITMAP); GdiObj *b = gobj(hb, GDI_BITMAP);
+    if (b) { b->bits = mem; b->stride = stride; b->w = w; b->h = h; b->bpp = bpp; }
+    fprintf(stderr, "[gdi] CreateDIBSection %dx%d %dbpp -> %08x\n", w, h, bpp, mem);
+    W32(EAX, hb);
 }
-static void imp_SelectObject(Cpu *c) { W32(EAX, 0x00200004); }
-static void imp_SetBkColor(Cpu *c) { W32(EAX, 0xFFFFFF); }
-static void imp_SetTextColor(Cpu *c) { W32(EAX, 0); }
-static void imp_GetTextExtentPoint32A(Cpu *c) {   // (hdc, str, len, SIZE*): fixed 8x16 cells until real fonts exist
-    ST32(ARG(3), 8 * ARG(2)); ST32(ARG(3) + 4, 16); W32(EAX, 1);
+static void imp_CreateFontA(Cpu *c) {   // (height, width, esc, orient, weight, italic, underline, strike, charset, ..., face)
+    uint32_t h = gdi_alloc(GDI_FONT); GdiObj *f = gobj(h, GDI_FONT);
+    if (f) {
+        f->fd.height = (int32_t)ARG(0); f->fd.weight = (int32_t)ARG(4); f->fd.italic = ARG(5) != 0; f->fd.charset = (int32_t)ARG(8);
+        if (ARG(13)) snprintf(f->fd.face, sizeof f->fd.face, "%s", GSTR(ARG(13)));
+        fprintf(stderr, "[gdi] CreateFont height %d weight %d charset %d face \"%s\" -> %08x\n", f->fd.height, f->fd.weight, f->fd.charset, f->fd.face, h);
+    }
+    W32(EAX, h);
 }
-static void imp_ExtTextOutW(Cpu *c) {
-    static int once;
-    if (!once++) fprintf(stderr, "[gdi] ExtTextOutW: text rendering not implemented yet\n");
+static void imp_SelectObject(Cpu *c) {
+    GdiObj *d = gobj(ARG(0), GDI_DC);
+    uint32_t h = ARG(1), old = 0;
+    if (d) {
+        if (gobj(h, GDI_BITMAP)) { old = d->bitmap; d->bitmap = h; }
+        else if (gobj(h, GDI_FONT)) { old = d->font; d->font = h; }
+        else old = h;
+    }
+    W32(EAX, old ? old : h);
+}
+static void imp_SetBkColor(Cpu *c) { GdiObj *d = gobj(ARG(0), GDI_DC); uint32_t o = d ? d->bk : 0; if (d) d->bk = ARG(1); W32(EAX, o); }
+static void imp_SetTextColor(Cpu *c) { GdiObj *d = gobj(ARG(0), GDI_DC); uint32_t o = d ? d->text : 0; if (d) d->text = ARG(1); W32(EAX, o); }
+static void imp_SetTextAlign(Cpu *c) { GdiObj *d = gobj(ARG(0), GDI_DC); uint32_t o = d ? d->align : 0; if (d) d->align = ARG(1); W32(EAX, o); }
+static const FontDesc *dc_font(GdiObj *d) {
+    static const FontDesc def = {16, 400, 0, 0, ""};
+    GdiObj *f = d ? gobj(d->font, GDI_FONT) : NULL;
+    return f ? &f->fd : &def;
+}
+static void imp_GetTextExtentPoint32A(Cpu *c) {   // (hdc, str, len, SIZE*)
+    const FontDesc *f = dc_font(gobj(ARG(0), GDI_DC));
+    int n = (int)ARG(2), cell = f->height > 0 ? f->height : -f->height, w = 0;
+    uint16_t s[256];
+    if (n > 256) n = 256;
+    for (int i = 0; i < n; i++) s[i] = *(uint8_t *)(G + ARG(1) + (uint32_t)i);
+    if (text_measure) w = text_measure(f, s, n, &cell);
+    else w = n * cell / 2;
+    ST32(ARG(3), (uint32_t)w); ST32(ARG(3) + 4, (uint32_t)cell);
     W32(EAX, 1);
 }
+static void put_px(GdiObj *b, int x, int y, uint32_t rgb) {   // rgb as COLORREF 0x00BBGGRR
+    int h = b->h < 0 ? -b->h : b->h;
+    if (x < 0 || y < 0 || x >= b->w || y >= h || b->bpp != 32) return;
+    int row = b->h > 0 ? h - 1 - y : y;
+    ST32(b->bits + (uint32_t)row * b->stride + 4u * (uint32_t)x, ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF));
+}
+static uint32_t get_px(GdiObj *b, int x, int y) {
+    int h = b->h < 0 ? -b->h : b->h;
+    int row = b->h > 0 ? h - 1 - y : y;
+    uint32_t v = LD32(b->bits + (uint32_t)row * b->stride + 4u * (uint32_t)x);
+    return ((v & 0xFF) << 16) | (v & 0xFF00) | ((v >> 16) & 0xFF);
+}
+static uint32_t mix(uint32_t a, uint32_t b, unsigned t) {   // t/255 of b over a
+    uint32_t r = 0;
+    for (int s = 0; s < 24; s += 8) r |= ((((a >> s) & 0xFF) * (255 - t) + ((b >> s) & 0xFF) * t + 127) / 255) << s;
+    return r;
+}
+static void imp_ExtTextOutW(Cpu *c) {   // (hdc, x, y, options, RECT*, str, count, dx)
+    GdiObj *d = gobj(ARG(0), GDI_DC), *b = d ? gobj(d->bitmap, GDI_BITMAP) : NULL;
+    if (!b || b->bpp != 32) { W32(EAX, 1); return; }
+    int x = (int32_t)ARG(1), y = (int32_t)ARG(2), n = (int)ARG(6);
+    int bw = b->w, bh = b->h < 0 ? -b->h : b->h;
+    if ((ARG(3) & 2) && ARG(4)) {   // ETO_OPAQUE
+        int l = (int32_t)LD32(ARG(4)), t = (int32_t)LD32(ARG(4) + 4), r = (int32_t)LD32(ARG(4) + 8), bo = (int32_t)LD32(ARG(4) + 12);
+        for (int yy = t; yy < bo; yy++) for (int xx = l; xx < r; xx++) put_px(b, xx, yy, d->bk);
+    }
+    if (n <= 0 || !ARG(5)) { W32(EAX, 1); return; }
+    if (n > 256) n = 256;
+    uint16_t s[256];
+    for (int i = 0; i < n; i++) s[i] = LD16(ARG(5) + 2u * (uint32_t)i);
+    const FontDesc *f = dc_font(d);
+    int cell = f->height > 0 ? f->height : -f->height;
+    int tw = text_measure ? text_measure(f, s, n, &cell) : 0;
+    uint8_t *a = calloc((size_t)bw * (size_t)bh, 1);
+    if (text_draw) text_draw(f, s, n, a, bw, bh, x, y);
+    for (int yy = 0; yy < bh; yy++)
+        for (int xx = 0; xx < bw; xx++) {
+            int inbox = xx >= x && xx < x + tw && yy >= y && yy < y + cell;
+            unsigned t = a[yy * bw + xx];
+            if (!t && !(inbox && d->bkmode == 2)) continue;
+            uint32_t under = d->bkmode == 2 && inbox ? d->bk : get_px(b, xx, yy);
+            put_px(b, xx, yy, mix(under, d->text, t));
+        }
+    free(a);
+    W32(EAX, 1);
+}
+static void imp_SetBkMode(Cpu *c) { GdiObj *d = gobj(ARG(0), GDI_DC); uint32_t o = d ? d->bkmode : 0; if (d) d->bkmode = ARG(1); W32(EAX, o); }
 
 const ImportDef user_imports[] = {
     {"USER32.DLL!RegisterClassA", 1, imp_RegisterClassA},
@@ -252,16 +381,17 @@ const ImportDef user_imports[] = {
     {"IMM32.DLL!ImmSetCompositionWindow", 2, ret1},
     {"IMM32.DLL!ImmSetConversionStatus", 3, ret1},
     {"IMM32.DLL!ImmSetOpenStatus", 2, ret1},
-    {"GDI32.DLL!CreateCompatibleDC", 1, gdi_new},
+    {"GDI32.DLL!CreateCompatibleDC", 1, imp_CreateCompatibleDC},
     {"GDI32.DLL!CreateDIBSection", 6, imp_CreateDIBSection},
-    {"GDI32.DLL!CreateFontA", 14, gdi_new},
+    {"GDI32.DLL!CreateFontA", 14, imp_CreateFontA},
     {"GDI32.DLL!DeleteDC", 1, ret1},
-    {"GDI32.DLL!DeleteObject", 1, ret1},
-    {"GDI32.DLL!GetStockObject", 1, gdi_new},
+    {"GDI32.DLL!DeleteObject", 1, imp_DeleteObject},
+    {"GDI32.DLL!GetStockObject", 1, imp_GetStockObject},
     {"GDI32.DLL!SelectObject", 2, imp_SelectObject},
     {"GDI32.DLL!SetBkColor", 2, imp_SetBkColor},
     {"GDI32.DLL!SetMapMode", 2, ret1},
-    {"GDI32.DLL!SetTextAlign", 2, ret0},
+    {"GDI32.DLL!SetTextAlign", 2, imp_SetTextAlign},
+    {"GDI32.DLL!SetBkMode", 2, imp_SetBkMode},
     {"GDI32.DLL!SetTextColor", 2, imp_SetTextColor},
     {"GDI32.DLL!GetTextExtentPoint32A", 4, imp_GetTextExtentPoint32A},
     {"GDI32.DLL!ExtTextOutW", 8, imp_ExtTextOutW},

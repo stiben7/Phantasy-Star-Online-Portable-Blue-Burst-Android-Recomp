@@ -16,7 +16,7 @@ ls "$GEN"/*.c | xargs -P ${JOBS:-16} -I{} sh -c 'o='"$OBJ"'/$(basename {} .c).pi
 $CC $CFLAGS -shared -o build/apk/lib/arm64-v8a/libpsobb.so "$OBJ"/*.pic.o \
   runtime/runtime.c runtime/uops.c runtime/seh.c runtime/win32.c runtime/win32_mem.c runtime/win32_file.c \
   runtime/win32_kernel.c runtime/win32_misc.c runtime/win32_user.c runtime/com.c runtime/d3d8.c runtime/d3d8_gl.c \
-  runtime/dinput.c runtime/winsock.c runtime/crash.c runtime/game.c platform/android_main.c $GLUE/android_native_app_glue.c \
+  runtime/dinput.c runtime/winsock.c runtime/crash.c runtime/game.c platform/android_main.c platform/android_text.c $GLUE/android_native_app_glue.c \
   -u ANativeActivity_onCreate -Wl,-z,max-page-size=16384 -lm -lEGL -lGLESv3 -landroid -llog
 "$BT/aapt2.exe" compile --dir android/res -o build/apk/res.zip
 "$BT/aapt2.exe" link -o build/apk/base.apk -I "$SDK/platforms/android-37.0/android.jar" \

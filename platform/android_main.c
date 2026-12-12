@@ -17,6 +17,7 @@ void gl_set_window(void *w);
 void input_pointer(int cx, int cy, int button, int down);
 void input_key(int dik, int vk, int ch, int down);
 extern int gl_view[4], gl_bb_w, gl_bb_h;
+void android_text_init(JavaVM *vm);
 
 // ---- logging: stdout/stderr -> logcat and files/log.txt --------------------------------------
 static FILE *logfile;
@@ -186,6 +187,7 @@ void android_main(struct android_app *app) {
     snprintf(exe_path, sizeof exe_path, "%s/PsoBB.exe", game_dir);
     start_logging(base);
     fprintf(stderr, "[android] files dir %s\n", base);
+    android_text_init(app->activity->vm);
     default_keymap();
     load_keymap(game_dir);
     ANativeActivity_setWindowFlags(app->activity, AWINDOW_FLAG_KEEP_SCREEN_ON | AWINDOW_FLAG_FULLSCREEN, 0);

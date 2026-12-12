@@ -69,7 +69,8 @@ static void reg_load(void) {
 static void reg_save(void) {
     char p[1200]; reg_path(p, sizeof p);
     FILE *f = fopen(p, "w");
-    if (!f) return;
+    if (!f) { remove(p); f = fopen(p, "w"); }   // e.g. a copy pushed by adb that the app may not write
+    if (!f) { fprintf(stderr, "[reg] cannot save %s\n", p); return; }
     for (int i = 0; i < nreg; i++) {
         fprintf(f, "%s\t%u\t", reg[i].name, reg[i].type);
         for (uint32_t k = 0; k < reg[i].len; k++) fprintf(f, "%02x", reg[i].data[k]);

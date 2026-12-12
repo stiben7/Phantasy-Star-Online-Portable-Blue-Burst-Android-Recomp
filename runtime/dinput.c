@@ -279,7 +279,19 @@ void camera_frame(void) {
     }
     if (!spin && !di_pad_acquired) return;
     float x = spin ? spin : di_pad_axis[3];
-    if (fabsf(x) < 0.2f) return;
+    // The game slides the camera position (+0x178, x/z at +0x178/+0x180) toward where the camera
+    // should be (+0x1a0/+0x1a8), so after the stick turns it the camera would keep gliding for a
+    // second. While the stick turns it, and for 2 frames after (the target point the game computed
+    // from the last turn), the position is put at the target point: it stops when the stick does.
+    static int snap;
+    if (fabsf(x) < 0.2f) {
+        if (snap > 0) {
+            snap--;
+            uint32_t cm = LD32(0xa48a54);
+            if (cm && LD32(cm) == 0xafc590u) { ST32(cm + 0x178, LD32(cm + 0x1a0)); ST32(cm + 0x180, LD32(cm + 0x1a8)); }
+        }
+        return;
+    }
     uint32_t cam = LD32(0xa48a54);
     if (!cam) return;
     if (LD32(cam) != 0xafc590u) {
@@ -290,5 +302,7 @@ void camera_frame(void) {
     if (invert) step = -step;
     ST32(cam + 0x210, (LD32(cam + 0x210) - (uint32_t)step) & 0xFFFF);   // yaw the camera eases toward
     ST32(cam + 0x194, LD32(cam + 0x194) - (uint32_t)step);              // current yaw
+    ST32(cam + 0x178, LD32(cam + 0x1a0)); ST32(cam + 0x180, LD32(cam + 0x1a8));
+    snap = 2;
 }
 

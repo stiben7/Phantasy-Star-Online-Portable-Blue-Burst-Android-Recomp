@@ -412,6 +412,8 @@ void input_pointer(int cx, int cy, int button, int down) {
         post_message(h, down ? 0x0201 : 0x0202, down ? 1 : 0, lp);   // WM_LBUTTONDOWN / UP
     } else post_message(h, 0x0200, di_mouse_buttons[0] ? 1 : 0, lp);   // WM_MOUSEMOVE
 }
+static uint32_t char_q[64], char_lp[64];
+static int char_head, char_tail;
 // Keyboard: DirectInput state + WM_KEYDOWN/UP (+ WM_CHAR for text) to the main window.
 extern uint8_t di_keys[256], di_keys_latch[256];
 void input_key(int dik, int vk, int ch, int down) {
@@ -420,5 +422,18 @@ void input_key(int dik, int vk, int ch, int down) {
     if (!h) return;
     uint32_t lp = 1u | (uint32_t)(dik & 0x7F) << 16 | (dik & 0x80 ? 1u << 24 : 0) | (down ? 0 : 0xC0000000u);
     if (vk) post_message(h, down ? 0x0100 : 0x0101, (uint32_t)vk, lp);
-    if (down && ch) post_message(h, 0x0102, (uint32_t)ch, lp);
+    if (down && ch) {   // the game keeps one character per frame: queue them, input_frame releases one
+        pthread_mutex_lock(&qlock);
+        if ((char_tail + 1) % 64 != char_head) { char_q[char_tail] = (uint32_t)ch; char_lp[char_tail] = lp; char_tail = (char_tail + 1) % 64; }
+        pthread_mutex_unlock(&qlock);
+    }
+}
+void input_frame(void) {   // called once per Present
+    uint32_t h = main_hwnd();
+    pthread_mutex_lock(&qlock);
+    int have = char_head != char_tail;
+    uint32_t ch = have ? char_q[char_head] : 0, lp = have ? char_lp[char_head] : 0;
+    if (have) char_head = (char_head + 1) % 64;
+    pthread_mutex_unlock(&qlock);
+    if (have && h) post_message(h, 0x0102, ch, lp);
 }

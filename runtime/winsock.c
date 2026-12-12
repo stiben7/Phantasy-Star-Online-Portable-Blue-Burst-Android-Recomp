@@ -9,6 +9,8 @@
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
+#include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -18,6 +20,36 @@
 #define SOCKET_ERROR 0xFFFFFFFFu
 #define RET(v) do { W32(EAX, (v)); return; } while (0)
 int net_trace;
+
+// Server override: game dir file server.txt (or env PSO_SERVER) holds a host name or IPv4 address.
+// The game's "localhost" and every connection to 127.0.0.1 (newserv's redirects) go there instead.
+static int server_loaded;
+static struct in_addr server_addr;
+static int server_override(struct in_addr *out) {
+    if (!server_loaded) {
+        server_loaded = 1;
+        char host[256] = "";
+        const char *e = getenv("PSO_SERVER");
+        if (e) snprintf(host, sizeof host, "%s", e);
+        else {
+            char path[600]; snprintf(path, sizeof path, "%s/server.txt", host_root);
+            FILE *f = fopen(path, "r");
+            if (f) { if (fgets(host, sizeof host, f)) host[strcspn(host, " \r\n\t")] = 0; fclose(f); }
+        }
+        if (host[0]) {
+            struct addrinfo hints, *res = NULL;
+            memset(&hints, 0, sizeof hints); hints.ai_family = AF_INET;
+            if (!getaddrinfo(host, NULL, &hints, &res) && res) {
+                server_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr; freeaddrinfo(res);
+                char ip[32]; inet_ntop(AF_INET, &server_addr, ip, sizeof ip);
+                fprintf(stderr, "[net] server override %s -> %s\n", host, ip);
+            } else fprintf(stderr, "[net] server override %s: cannot resolve\n", host);
+        }
+    }
+    if (!server_addr.s_addr) return 0;
+    *out = server_addr;
+    return 1;
+}
 
 static int fd_of(uint32_t s) { return s >= SOCK_BASE && s < SOCK_BASE + 65536 ? (int)(s - SOCK_BASE) : -1; }
 static uint32_t wsa_error(int e) {
@@ -54,6 +86,7 @@ static void imp_connect(Cpu *c) {
     struct sockaddr_in sa; memset(&sa, 0, sizeof sa);
     memcpy(&sa, G + ARG(1), ARG(2) < sizeof sa ? ARG(2) : sizeof sa);
     sa.sin_family = (sa_family_t)LD16(ARG(1));
+    if (sa.sin_addr.s_addr == htonl(INADDR_LOOPBACK)) server_override(&sa.sin_addr);
     char ip[32]; inet_ntop(AF_INET, &sa.sin_addr, ip, sizeof ip);
     int r = connect(fd, (struct sockaddr *)&sa, sizeof sa);
     fprintf(stderr, "[net] connect %s:%u -> %s\n", ip, ntohs(sa.sin_port), r ? strerror(errno) : "ok");
@@ -176,10 +209,15 @@ static void imp_gethostbyname(Cpu *c) {
     const char *name = GSTR(ARG(0));
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof hints); hints.ai_family = AF_INET;
-    int r = getaddrinfo(name, NULL, &hints, &res);
-    if (r || !res) { fprintf(stderr, "[net] gethostbyname(%s) failed\n", name); set_last_error(c, 11001); RET(0); }
-    uint32_t addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr.s_addr;
-    freeaddrinfo(res);
+    struct in_addr ov;
+    uint32_t addr;
+    if (!strcasecmp(name, "localhost") && server_override(&ov)) addr = ov.s_addr;
+    else {
+        int r = getaddrinfo(name, NULL, &hints, &res);
+        if (r || !res) { fprintf(stderr, "[net] gethostbyname(%s) failed\n", name); set_last_error(c, 11001); RET(0); }
+        addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr.s_addr;
+        freeaddrinfo(res);
+    }
     snprintf(GSTR(he + 64), 128, "%s", name);
     ST32(he + 40, addr);                 // the address
     ST32(he + 48, he + 40); ST32(he + 52, 0);   // h_addr_list

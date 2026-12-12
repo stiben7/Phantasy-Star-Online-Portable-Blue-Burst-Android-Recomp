@@ -101,7 +101,7 @@ static Resource *texture_new(ComClass *cls, int type, int w, int h, int levels, 
             total += (size + 15) & ~15u;
         }
     r->size = total;
-    r->mem = total >= (1 << 20) ? virtual_alloc(0, total) : guest_alloc(total);
+    r->mem = guest_alloc(total);
     memset(G + r->mem, 0, total);
     r->dirty = 1;
     return r;
@@ -261,7 +261,7 @@ static Surface *standalone_surface(int w, int h, uint32_t fmt, uint32_t usage, i
     s->own->format = fmt; s->own->usage = usage;
     uint32_t pitch, size; level_layout(fmt, w, h, &pitch, &size);
     s->own->level_pitch[0] = pitch; s->own->size = size;
-    if (with_mem) { s->own->mem = size >= (1 << 20) ? virtual_alloc(0, size) : guest_alloc(size); memset(G + s->own->mem, 0, size); }
+    if (with_mem) { s->own->mem = guest_alloc(size); memset(G + s->own->mem, 0, size); }
     s->guest = com_new(&cls_surface, s);
     return s;
 }
@@ -459,7 +459,8 @@ static void dev_Reset(Cpu *c) {
     device_defaults(d);
     RET(gl_init(d) ? D3DERR_NOTAVAILABLE : S_OK);
 }
-static void dev_Present(Cpu *c) { DEV; gl_present(d); d->frame++; RET(S_OK); }
+void input_frame(void);
+static void dev_Present(Cpu *c) { DEV; gl_present(d); d->frame++; input_frame(); RET(S_OK); }
 static void dev_GetBackBuffer(Cpu *c) { DEV; ST32(ARG(3), d->backbuffer->guest); RET(S_OK); }
 static void dev_GetRasterStatus(Cpu *c) { ST32(ARG(1), 0); ST32(ARG(1) + 4, 0); RET(S_OK); }
 static void dev_SetGammaRamp(Cpu *c) {}
@@ -481,7 +482,7 @@ static void dev_CreateCubeTexture(Cpu *c) {   // (edge, levels, usage, fmt, pool
 static void dev_CreateVertexBuffer(Cpu *c) {   // (len, usage, fvf, pool, pp)
     Resource *r = res_new(RT_VERTEXBUFFER, &cls_vb);
     r->size = ARG(1); r->usage = ARG(2); r->fvf = ARG(3); r->pool = ARG(4); r->format = FMT_VERTEXDATA;
-    r->mem = r->size >= (1 << 20) ? virtual_alloc(0, r->size) : guest_alloc(r->size ? r->size : 4);
+    r->mem = guest_alloc(r->size ? r->size : 4);
     r->dirty = 1;
     ST32(ARG(5), r->guest);
     RET(S_OK);
@@ -489,7 +490,7 @@ static void dev_CreateVertexBuffer(Cpu *c) {   // (len, usage, fvf, pool, pp)
 static void dev_CreateIndexBuffer(Cpu *c) {   // (len, usage, fmt, pool, pp)
     Resource *r = res_new(RT_INDEXBUFFER, &cls_ib);
     r->size = ARG(1); r->usage = ARG(2); r->format = ARG(3); r->pool = ARG(4);
-    r->mem = r->size >= (1 << 20) ? virtual_alloc(0, r->size) : guest_alloc(r->size ? r->size : 4);
+    r->mem = guest_alloc(r->size ? r->size : 4);
     r->dirty = 1;
     ST32(ARG(5), r->guest);
     RET(S_OK);

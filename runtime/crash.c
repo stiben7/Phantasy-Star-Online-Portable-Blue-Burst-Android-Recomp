@@ -21,6 +21,7 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
     if (a >= (uintptr_t)G && a < (uintptr_t)G + (1ull << 32))
         fprintf(stderr, "*** guest address %08lx\n", (unsigned long)(a - (uintptr_t)G));
     else fprintf(stderr, "*** host address %p\n", (void *)a);
+    usleep(300000);   // let the platform log thread drain stderr
     _exit(128 + sig);
 }
 

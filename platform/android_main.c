@@ -5,6 +5,7 @@
 #include <android/log.h>
 #include <android/window.h>
 #include <android_native_app_glue.h>
+#include <jni.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -35,7 +36,9 @@ static void *log_thread(void *arg) {
     return NULL;
 }
 static void start_logging(const char *dir) {
-    char path[512]; snprintf(path, sizeof path, "%s/log.txt", dir);
+    char path[512], prev[520]; snprintf(path, sizeof path, "%s/log.txt", dir);
+    snprintf(prev, sizeof prev, "%s/log_prev.txt", dir);
+    rename(path, prev);
     logfile = fopen(path, "w");
     int p[2]; pipe(p);
     dup2(p[1], 1); dup2(p[1], 2);
@@ -89,15 +92,47 @@ static void load_keymap(const char *dir) {
     fprintf(stderr, "[input] keymap.txt: %d entries\n", n);
 }
 
-static void key(int ak, int down, int shift) {
-    if (ak < 0 || ak >= 512 || !keymap[ak].dik) return;
-    int ch = 0, vk = keymap[ak].vk;
-    if (ak >= AKEYCODE_A && ak <= AKEYCODE_Z) ch = shift ? vk : vk + 32;
-    else if (ak >= AKEYCODE_0 && ak <= AKEYCODE_9) ch = vk;
-    else if (vk == 0x20 || vk == 0x0D || vk == 0x08) ch = vk;
-    if (ak >= AKEYCODE_BUTTON_A && ak <= AKEYCODE_BUTTON_MODE) ch = vk == 0x0D ? 0x0D : 0;   // pads don't type
-    input_key(keymap[ak].dik, vk, ch, down);
+// ---- JNI helpers on the activity thread: soft keyboard, key characters ------------------------
+static struct android_app *g_app;
+static JNIEnv *main_env(void) {
+    static JNIEnv *e;
+    if (!e) (*g_app->activity->vm)->AttachCurrentThread(g_app->activity->vm, &e, NULL);
+    return e;
 }
+static void toggle_keyboard(void) {
+    JNIEnv *e = main_env();
+    jobject act = g_app->activity->clazz;
+    jclass cAct = (*e)->GetObjectClass(e, act);
+    jobject imm = (*e)->CallObjectMethod(e, act, (*e)->GetMethodID(e, cAct, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;"),
+                                         (*e)->NewStringUTF(e, "input_method"));
+    jclass cImm = (*e)->GetObjectClass(e, imm);
+    (*e)->CallVoidMethod(e, imm, (*e)->GetMethodID(e, cImm, "toggleSoftInput", "(II)V"), 2 /* SHOW_FORCED */, 0);
+    if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionDescribe(e); (*e)->ExceptionClear(e); }
+    (*e)->DeleteLocalRef(e, imm); (*e)->DeleteLocalRef(e, cImm); (*e)->DeleteLocalRef(e, cAct);
+    fprintf(stderr, "[input] soft keyboard toggled\n");
+}
+static int key_char(int device, int ak, int meta) {   // KeyCharacterMap.load(device).get(keycode, meta)
+    JNIEnv *e = main_env();
+    jclass c = (*e)->FindClass(e, "android/view/KeyCharacterMap");
+    jobject m = (*e)->CallStaticObjectMethod(e, c, (*e)->GetStaticMethodID(e, c, "load", "(I)Landroid/view/KeyCharacterMap;"), device);
+    int ch = 0;
+    if (!(*e)->ExceptionCheck(e) && m) ch = (*e)->CallIntMethod(e, m, (*e)->GetMethodID(e, c, "get", "(II)I"), ak, meta);
+    if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); ch = 0; }
+    if (m) (*e)->DeleteLocalRef(e, m);
+    (*e)->DeleteLocalRef(e, c);
+    return ch & 0x80000000 ? 0 : ch;   // COMBINING_ACCENT flag -> nothing
+}
+
+static int input_trace;
+static void key_full(int ak, int down, int ch) {
+    if (input_trace) fprintf(stderr, "[input] key %d %s char %d dik %x\n", ak, down ? "down" : "up", ch, ak >= 0 && ak < 512 ? keymap[ak].dik : 0);
+    int dik = ak >= 0 && ak < 512 ? keymap[ak].dik : 0, vk = ak >= 0 && ak < 512 ? keymap[ak].vk : 0;
+    if (!dik && !ch) return;
+    if (ak >= AKEYCODE_BUTTON_A && ak <= AKEYCODE_BUTTON_MODE) ch = vk == 0x0D ? 0x0D : 0;   // pads don't type
+    if (vk == 0x0D || vk == 0x08 || vk == 0x1B) ch = vk;
+    input_key(dik, vk, ch, down);
+}
+static void key(int ak, int down, int shift) { key_full(ak, down, 0); (void)shift; }
 
 // analog stick / hat -> arrow keys
 static int axis_state[4];   // left, right, up, down held
@@ -126,7 +161,10 @@ static int32_t on_input(struct android_app *app, AInputEvent *e) {
         if (AKeyEvent_getRepeatCount(e) > 0 && a == AKEY_EVENT_ACTION_DOWN) return 1;
         int ak = AKeyEvent_getKeyCode(e);
         if (ak == AKEYCODE_VOLUME_UP || ak == AKEYCODE_VOLUME_DOWN) return 0;
-        key(ak, a == AKEY_EVENT_ACTION_DOWN, (AKeyEvent_getMetaState(e) & AMETA_SHIFT_ON) != 0);
+        if (ak == AKEYCODE_BUTTON_THUMBL) { if (a == AKEY_EVENT_ACTION_DOWN) toggle_keyboard(); return 1; }
+        int down = a == AKEY_EVENT_ACTION_DOWN, ch = 0;
+        if (down && (src & AINPUT_SOURCE_GAMEPAD) != AINPUT_SOURCE_GAMEPAD) ch = key_char(AInputEvent_getDeviceId(e), ak, AKeyEvent_getMetaState(e));
+        key_full(ak, down, ch);
         return 1;
     }
     if (type != AINPUT_EVENT_TYPE_MOTION) return 0;
@@ -140,6 +178,12 @@ static int32_t on_input(struct android_app *app, AInputEvent *e) {
         return 1;
     }
     int a = AMotionEvent_getAction(e) & AMOTION_EVENT_ACTION_MASK;
+    if (a == AMOTION_EVENT_ACTION_POINTER_DOWN && AMotionEvent_getPointerCount(e) == 2) {   // two-finger tap
+        pointer(AMotionEvent_getX(e, 0), AMotionEvent_getY(e, 0), 1, 0);
+        toggle_keyboard();
+        return 1;
+    }
+    if (AMotionEvent_getPointerCount(e) > 1) return 1;
     float x = AMotionEvent_getX(e, 0), y = AMotionEvent_getY(e, 0);
     if (a == AMOTION_EVENT_ACTION_DOWN) { pointer(x, y, 0, 0); pointer(x, y, 1, 1); }
     else if (a == AMOTION_EVENT_ACTION_MOVE || a == AMOTION_EVENT_ACTION_HOVER_MOVE) pointer(x, y, 0, 0);
@@ -181,6 +225,7 @@ static void on_cmd(struct android_app *app, int32_t cmd) {
 }
 
 void android_main(struct android_app *app) {
+    g_app = app;
     const char *base = app->activity->externalDataPath;
     if (!base) base = app->activity->internalDataPath;
     snprintf(game_dir, sizeof game_dir, "%s/game", base);
@@ -188,6 +233,18 @@ void android_main(struct android_app *app) {
     start_logging(base);
     fprintf(stderr, "[android] files dir %s\n", base);
     android_text_init(app->activity->vm);
+    char envp[600]; snprintf(envp, sizeof envp, "%s/env.txt", game_dir);   // KEY=VALUE lines -> setenv
+    FILE *ef = fopen(envp, "r");
+    if (ef) {
+        char line[512];
+        while (fgets(line, sizeof line, ef)) {
+            line[strcspn(line, "\r\n")] = 0;
+            char *eq = strchr(line, '=');
+            if (line[0] != '#' && eq) { *eq = 0; setenv(line, eq + 1, 1); fprintf(stderr, "[android] env %s=%s\n", line, eq + 1); }
+        }
+        fclose(ef);
+    }
+    input_trace = getenv("INPUT_TRACE") != NULL;
     default_keymap();
     load_keymap(game_dir);
     ANativeActivity_setWindowFlags(app->activity, AWINDOW_FLAG_KEEP_SCREEN_ON | AWINDOW_FLAG_FULLSCREEN, 0);

@@ -71,6 +71,7 @@ class Gen:
     def __init__(self, regs, userops, funcs, seh=None):
         self.regs, self.userops, self.funcs = regs, userops, funcs
         self.by_entry = {f.entry: f for f in funcs}
+        self.missing = set()   # constant call/jump targets with no recompiled function
         # __except blocks: handler address -> owning function (from analysis/tools/seh_scan.py)
         self.resume = {}
         for line in open(seh) if seh else []:
@@ -192,6 +193,7 @@ class Gen:
             return f'{{ uint32_t t = {R(a[0])}; switch (t) {{ {cases} default: JUMP_GUEST(t); {self.ret} }} }}'
         if opc == 'CALL':
             t = a[0].off
+            if t not in self.by_entry and t < 0xFE000000: self.missing.add(t)
             return f'f_{t:x}(c);' if t in self.by_entry else f'CALL_GUEST({t:#x}u);'
         if opc == 'CALLIND':
             return f'CALL_GUEST({R(a[0])});'
@@ -212,6 +214,7 @@ class Gen:
             return f'goto L_{t:x};'
         if t in self.by_entry:
             return f'f_{t:x}(c); {self.ret}'          # tail call into another function
+        if t < 0xFE000000: self.missing.add(t)
         return f'JUMP_GUEST({t:#x}u); {self.ret}'
 
     # ---- one function -------------------------------------------------------
@@ -293,6 +296,14 @@ HOOKS = {int(l.split()[0], 16) for l in open(_hp) if l.strip() and not l.startsw
 
 if __name__ == '__main__':
     regs, userops, funcs = parse(sys.argv[1])
-    ok, bad = Gen(regs, userops, funcs, sys.argv[3] if len(sys.argv) > 3 else None).emit(sys.argv[2])
+    g = Gen(regs, userops, funcs, sys.argv[3] if len(sys.argv) > 3 else None)
+    ok, bad = g.emit(sys.argv[2])
     print(f'{len(ok)}/{len(funcs)} functions translated')
+    # Targets of direct calls/jumps that have no function (e.g. strcat jumping into strcpy's body):
+    # recomp/branch_extras.txt feeds them back to ExportPcode as extra entries.
+    lo, hi = 0x401000, 0x8CC000
+    miss = sorted(t for t in g.missing if lo <= t < hi)
+    print(f'{len(miss)} branch targets without a function')
+    with open(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 'branch_extras.txt'), 'a') as bf:
+        for t in miss: bf.write(f'N {t:x}\n')
     for k, n in bad.most_common(20): print(f'  unsupported: {k} x{n}')

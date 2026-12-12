@@ -102,6 +102,11 @@ static uint32_t block_size(uint32_t p) { return LD32(p - 4) == MAGIC_BIG ? LD32(
 void guest_free(uint32_t p) {
     if (!p) return;
     uint32_t h = p - 8;
+    if (p >= VA_LO && p < VA_HI && !(p % GRAN) && va_len[(p - VA_LO) / GRAN]) {   // a VirtualAlloc block
+        fprintf(stderr, "guest_free: %08x is a VirtualAlloc block, releasing it\n", p);
+        virtual_release(p); return;
+    }
+    if (h < VA_LO || h >= VA_HI || !va_used[(h - VA_LO) / GRAN]) { fprintf(stderr, "guest_free: %08x is not heap memory\n", p); return; }
     if (LD32(h + 4) == MAGIC_BIG) { virtual_release(h); return; }
     if (LD32(h + 4) != MAGIC_USED) { fprintf(stderr, "guest_free: bad block %08x\n", p); return; }
     uint32_t total = LD32(h), cls = total / 16;

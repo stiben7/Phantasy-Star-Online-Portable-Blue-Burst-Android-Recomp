@@ -593,16 +593,17 @@ static GLenum gl_stencil_op(uint32_t o) {
 static GLenum gl_wrap(uint32_t a) { return a == 2 || a == 5 ? GL_MIRRORED_REPEAT : a == 3 ? GL_CLAMP_TO_EDGE : a == 4 ? GL_CLAMP_TO_BORDER : GL_REPEAT; }
 
 // ---- camera tilt ----------------------------------------------------------------------------
-// The right stick's up/down orbits the main camera around what it looks at (dinput.c sets
-// cam_pitch). Applied here, to the view matrix used for drawing only (the game's own copy, which it
+// The right stick's up/down orbits the main camera around what it looks at, to the pitch the player
+// chose (dinput.c: cam_hold, while cam_manual). Applied here, to the view matrix used for drawing only (the game's own copy, which it
 // may read back, is unchanged): V' = V * T(0,0,dist) * Rx(pitch) * T(0,0,-dist) in D3D row-vector
 // convention, the target being at (0,0,-dist) in this right-handed view space. Only the game's main camera view (the matrix at 0xacbf80) is tilted.
-extern float cam_pitch;
+extern int cam_manual;
+extern float cam_hold, cam_hold_prev;
 static const float *tilt_ref;   // while replaying a blended frame: the view the game set for this draw
-static float replay_t = 1, pitch_shown;   // blend position of the frame being drawn; tilt of the last tick shown
+static float replay_t = 1;      // blend position of the frame being drawn
 static void interp_flush(Device *d);
 static const float *tilted_view(const float *v, float *out) {
-    if (cam_pitch == 0 && pitch_shown == 0) return v;
+    if (!cam_manual) return v;
     const float *main_view = (const float *)(G + 0xacbf80), *ref = tilt_ref ? tilt_ref : v;
     for (int i = 0; i < 16; i++) if (fabsf(ref[i] - main_view[i]) > 1e-3f) return v;
     uint32_t cam = LD32(0xa48a54);
@@ -612,8 +613,10 @@ static const float *tilted_view(const float *v, float *out) {
     float dist = sqrtf((t[0] - e[0]) * (t[0] - e[0]) + (t[1] - e[1]) * (t[1] - e[1]) + (t[2] - e[2]) * (t[2] - e[2]));
     if (!(dist > 1 && dist < 10000)) return v;
     dist = -dist;   // Ninja's view space is right-handed: the camera looks down -z, so the target is at z = -dist
-    float pitch = pitch_shown + (cam_pitch - pitch_shown) * replay_t;
-    if (pitch == 0) return v;
+    // the game's pitch in this view (forward y = row 1, column 2), and the turn that reaches the chosen one
+    float fy = v[6] > 1 ? 1 : v[6] < -1 ? -1 : v[6];
+    float pitch = cam_hold_prev + (cam_hold - cam_hold_prev) * replay_t - asinf(fy);
+    if (fabsf(pitch) < 1e-5f) return v;
     float c = cosf(pitch), sn = sinf(pitch);
     // M = T(0,0,-dist) * Rx * T(0,0,dist): a row vector (x,y,z,1) maps to
     // (x, y c - (z-dist) s, y s + (z-dist) c + dist, 1)
@@ -1376,7 +1379,6 @@ void gl_present(Device *d) {
         x_present(d);
         f->valid = 0;
     }
-    pitch_shown = cam_pitch;
     rcur ^= 1;
     RFrame *n = &rf[rcur];
     n->ncmd = n->nst = 0; n->ndata = 0; n->immediate = 0; n->valid = 0;

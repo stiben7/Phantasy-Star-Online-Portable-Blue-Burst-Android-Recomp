@@ -271,24 +271,42 @@ void camera_follow_probe(Cpu *c) {
     if (state == 2) { ST32(o + 0xf8, 0); ST32(o + 0xf4, 0); }
     else if (state == 1 && !(LD32(o + 0xfc) & 1)) ST32(o + 0x10c, LD32(o + 0x30));
 }
-float cam_pitch;   // extra up/down orbit (radians) applied to the main view at draw time (d3d8_gl.c)
+// Up/down tilt. The game sets the camera's vertical angle itself (it follows the terrain), so a
+// tilt added on top of it kept moving whenever the game re-adjusted. Instead the first push of the
+// stick takes over the vertical angle where it is (cam_hold, the sine of the view's forward y in
+// radians, i.e. its pitch) and the camera stays at the angle chosen; d3d8_gl.c tilts the drawn view
+// by whatever separates the game's angle from it. The recentre button (R1) and a new camera (area
+// change) hand the angle back to the game.
+int cam_manual;
+float cam_hold, cam_hold_prev;   // chosen pitch now and at the previous tick (the drawn frames blend them)
 void camera_frame(void) {
-    static int init, invert, invert_y; static float spin, pitch_test;
+    static int init, invert, invert_y; static float spin;
+    static uint32_t last_cam;
     if (!init) {
         init = 1;
         const char *s = getenv("CAM_SPIN"); spin = s ? (float)atof(s) : 0;
         s = getenv("PSO_CAM_INVERT"); invert = s && atoi(s);
         s = getenv("PSO_CAM_INVERT_Y"); invert_y = s && atoi(s);
-        s = getenv("CAM_PITCH"); pitch_test = s ? (float)atof(s) : 0;
     }
-    if (pitch_test) cam_pitch = pitch_test;
-    else if (di_pad_acquired) {   // right stick up/down: tilt, within limits
+    cam_hold_prev = cam_hold;
+    {
+        uint32_t cm = LD32(0xa48a54);
+        if (cm != last_cam || ((di_pad_buttons | di_pad_latch) & (1u << 5))) cam_manual = 0;   // new camera, or recentre (R1)
+        last_cam = cm;
+    }
+    if (di_pad_acquired) {   // right stick up/down: tilt, within limits
         float y = di_pad_axis[4];
         if (fabsf(y) >= 0.2f) {
+            if (!cam_manual) {   // start from where the camera is now
+                float fy = ((const float *)(G + 0xacbf80))[6];
+                fy = fy > 1 ? 1 : fy < -1 ? -1 : fy;
+                cam_hold = cam_hold_prev = asinf(fy);
+                cam_manual = 1;
+            }
             float r = (y > 0 ? y - 0.2f : y + 0.2f) / 0.8f;
-            cam_pitch += (invert_y ? -r : r) * 0.035f;
-            if (cam_pitch < -0.35f) cam_pitch = -0.35f;
-            if (cam_pitch > 0.6f) cam_pitch = 0.6f;
+            cam_hold += (invert_y ? -r : r) * 0.035f;
+            if (cam_hold < -0.35f) cam_hold = -0.35f;
+            if (cam_hold > 0.8f) cam_hold = 0.8f;
         }
     }
     if (!spin && !di_pad_acquired) return;

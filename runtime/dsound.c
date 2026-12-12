@@ -110,9 +110,13 @@ static AAudioStream *stream;
 static float peak;
 static int total, meter_logs, dumped;
 static FILE *dump;   // DSOUND_DUMP=path: first 30 s of output as raw s16le stereo 48 kHz
+// Set while the app is in the background: the mixer keeps running (so the game's play cursors keep
+// moving as on a PC that lost focus) but nothing is heard.
+volatile int dsound_muted;
 static aaudio_data_callback_result_t on_audio(AAudioStream *s, void *user, void *data, int32_t frames) {
     float tmp[2 * 4096];
     int16_t *o = data;
+    int32_t all = frames;
     while (frames > 0) {
         int n = frames > 4096 ? 4096 : frames;
         mix(tmp, n);
@@ -122,6 +126,7 @@ static aaudio_data_callback_result_t on_audio(AAudioStream *s, void *user, void 
         }
         frames -= n; total += n;
     }
+    if (dsound_muted) memset(data, 0, (size_t)all * 2 * sizeof(int16_t));
     if (dump && dumped < OUT_RATE * 2 * 30) { size_t k = (size_t)(o - (int16_t *)data); fwrite(data, 2, k, dump); dumped += (int)k; if (dumped >= OUT_RATE * 2 * 30) { fclose(dump); dump = NULL; } }
     if (total >= OUT_RATE * 5) {   // level log every 5 s
         int playing = 0;

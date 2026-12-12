@@ -268,6 +268,7 @@ static void *game_thread(void *arg) {
     fflush(NULL);
     _exit(r);
 }
+extern volatile int dsound_muted;
 static int started;
 
 static void on_cmd(struct android_app *app, int32_t cmd) {
@@ -294,6 +295,14 @@ static void on_cmd(struct android_app *app, int32_t cmd) {
         break;
     case APP_CMD_TERM_WINDOW:
         gl_set_window(NULL);
+        break;
+    case APP_CMD_STOP:    // in the background: silence (the game keeps running, so online play stays connected)
+        dsound_muted = 1;
+        fprintf(stderr, "[android] in the background: sound off\n");
+        break;
+    case APP_CMD_START:
+        if (dsound_muted) fprintf(stderr, "[android] back in front: sound on\n");
+        dsound_muted = 0;
         break;
     }
 }

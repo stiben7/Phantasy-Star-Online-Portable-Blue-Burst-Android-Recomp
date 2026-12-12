@@ -14,7 +14,9 @@ Log: `adb logcat -s psobb` or `files/log.txt`.
 Controls: the controller is a DirectInput gamepad to the game (what x360ce-style wrappers do on
 PC), so movement is analog and the game's own pad settings apply. It reports X/Y = left stick,
 Rx/Ry = right stick, Z = triggers, a POV hat = d-pad, and buttons 0-11 = A B X Y L1 R1 Select
-Start L3 R3 L2 R2 (L3 is kept for the soft keyboard). `PSO_PAD=0` turns this off; the pad then
+Start L3 R3 L2 R2 (L3 is kept for the soft keyboard). The right stick turns the camera (the port's
+version of Ephinea's "Analog Camera Control"; `PSO_CAM_INVERT=1` reverses it); the game's own
+recentre button still works. `PSO_PAD=0` turns this off; the pad then
 types keys instead (A = Enter, B = Escape, X/Y/R1 = Z/X/C, L1 = Ctrl, R2 = Shift, L2 = Space,
 d-pad / stick = arrows; override with `files/game/keymap.txt`, lines
 `<android keycode> <DIK hex> <VK hex>`). Touch = mouse.

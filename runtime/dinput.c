@@ -250,3 +250,30 @@ const ImportDef dinput_imports[] = {
     {"DINPUT8.DLL!DirectInput8Create", 5, imp_DirectInput8Create},
     {0, 0, 0},
 };
+
+// ---- analog camera --------------------------------------------------------------------------------
+// The base game only recentres the camera. Like Ephinea's "Analog Camera Control", the right stick
+// turns it. The active camera object is *0xa48a54 (class vtable 0xafc590): +0x210 is the yaw it eases
+// toward and +0x194 its current yaw (integer angle, 0x10000 = full turn); both are turned each frame.
+// PSO_CAM_INVERT=1 reverses the direction; CAM_SPIN=<-1..1> fakes the stick for testing.
+void camera_frame(void) {
+    static int init, invert; static float spin;
+    if (!init) {
+        init = 1;
+        const char *s = getenv("CAM_SPIN"); spin = s ? (float)atof(s) : 0;
+        s = getenv("PSO_CAM_INVERT"); invert = s && atoi(s);
+    }
+    if (!spin && !di_pad_acquired) return;
+    float x = spin ? spin : di_pad_axis[3];
+    if (fabsf(x) < 0.2f) return;
+    uint32_t cam = LD32(0xa48a54);
+    if (!cam) return;
+    if (LD32(cam) != 0xafc590u) {
+        static uint32_t warned; if (warned != LD32(cam)) { warned = LD32(cam); fprintf(stderr, "[camera] unknown camera class %08x: not turned\n", warned); }
+        return;
+    }
+    int32_t step = (int32_t)lroundf((x > 0 ? x - 0.2f : x + 0.2f) / 0.8f * 0x300);
+    if (invert) step = -step;
+    ST32(cam + 0x210, (LD32(cam + 0x210) - (uint32_t)step) & 0xFFFF);   // yaw the camera eases toward
+    ST32(cam + 0x194, LD32(cam + 0x194) - (uint32_t)step);              // current yaw
+}

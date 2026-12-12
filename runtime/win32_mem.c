@@ -197,7 +197,7 @@ void mem_dump_check(void) {
     FILE *f = fopen(out, "wb"); if (!f) return;
     dump_range(f, 0x8F8000, 0x268000);   // .data .. end of image
     pthread_mutex_lock(&va_lock);
-    for (uint32_t i = 0; i < NGRAN; i++) if (va_len[i] && (va_len[i] < 16 || va_len[i] == ARENA / GRAN)) dump_range(f, VA_LO + i * GRAN, va_len[i] * GRAN);
+    for (uint32_t i = 0; i < NGRAN; i++) if (va_len[i]) dump_range(f, VA_LO + i * GRAN, va_len[i] * GRAN);
     pthread_mutex_unlock(&va_lock);
     long sz = ftell(f); fclose(f);
     fprintf(stderr, "[memdump] wrote %ld bytes\n", sz);

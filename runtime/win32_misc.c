@@ -2,6 +2,7 @@
 // shell, winsock helpers that need no sockets.
 #include "win32_kernel.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // ---- wsprintfA (cdecl, varargs on the guest stack) ----------------------------------------------
@@ -58,8 +59,114 @@ static void imp_InitializeSecurityDescriptor(Cpu *c) { memset(G + ARG(0), 0, 20)
 static void imp_SetSecurityDescriptorDacl(Cpu *c) { W32(EAX, 1); }
 
 // ---- SNMP (used to read the network adapter's MAC address) --------------------------------------
-static void imp_Snmp_fail(Cpu *c) { W32(EAX, 0); }
-static void imp_SnmpUtilVarBindFree(Cpu *c) {}
+// snmpapi.dll helpers and inetmib1.dll, the MIB-II extension agent every Windows install has. The
+// game walks the interface table (ifType, ifPhysAddress) with GETNEXT until it finds an Ethernet
+// interface. Android does not expose the real MAC, so the agent reports one Ethernet interface
+// with a random locally administered address, created once and kept in hwaddr.txt in the game folder.
+// AsnObjectIdentifier {UINT idLength; UINT *ids} (8 bytes); AsnAny {BYTE asnType; pad; value} (16);
+// SnmpVarBind {name; value} (24); SnmpVarBindList {SnmpVarBind *list; UINT len}.
+enum { ASN_INTEGER = 0x02, ASN_OCTETSTRING = 0x04, SNMP_GETNEXT = 0xA1, SNMP_ERR_NOSUCHNAME = 2 };
+static uint32_t oid_alloc(uint32_t dst, const uint32_t *ids, uint32_t n) {
+    uint32_t p = n ? guest_alloc(4 * n) : 0;
+    for (uint32_t i = 0; i < n; i++) ST32(p + 4 * i, ids[i]);
+    ST32(dst, n); ST32(dst + 4, p);
+    return p || !n;
+}
+static void imp_SnmpUtilOidCpy(Cpu *c) {   // (dst, src) -> SNMPAPI_NOERROR (1) / SNMPAPI_ERROR (0)
+    uint32_t n = LD32(ARG(1)), src = LD32(ARG(1) + 4);
+    uint32_t ids[128];
+    if (n > 128) { W32(EAX, 0); return; }
+    for (uint32_t i = 0; i < n; i++) ids[i] = LD32(src + 4 * i);
+    W32(EAX, oid_alloc(ARG(0), ids, n));
+}
+static int oid_ncmp(uint32_t a, uint32_t b, uint32_t n) {
+    uint32_t la = LD32(a), lb = LD32(b), pa = LD32(a + 4), pb = LD32(b + 4);
+    for (uint32_t i = 0; i < n; i++) {
+        if (i >= la || i >= lb) return i >= la && i >= lb ? 0 : i >= la ? -1 : 1;
+        uint32_t x = LD32(pa + 4 * i), y = LD32(pb + 4 * i);
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return 0;
+}
+static void imp_SnmpUtilOidNCmp(Cpu *c) { W32(EAX, (uint32_t)oid_ncmp(ARG(0), ARG(1), ARG(2))); }
+static void free_any(uint32_t v) {
+    if (LD8(v) == ASN_OCTETSTRING && LD32(v + 12) && LD32(v + 4)) guest_free(LD32(v + 4));   // dynamic stream
+    memset(G + v, 0, 16);
+}
+static void imp_SnmpUtilVarBindFree(Cpu *c) {
+    uint32_t vb = ARG(0);
+    if (LD32(vb + 4)) guest_free(LD32(vb + 4));
+    ST32(vb, 0); ST32(vb + 4, 0);
+    free_any(vb + 8);
+}
+
+static uint8_t mib_mac[6];
+static void load_mac(void) {
+    if (mib_mac[0]) return;
+    char path[1200]; snprintf(path, sizeof path, "%s/hwaddr.txt", host_root);
+    unsigned m[6];
+    FILE *f = fopen(path, "r");
+    if (f && fscanf(f, "%x:%x:%x:%x:%x:%x", &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) == 6 && (m[0] & 2))
+        for (int i = 0; i < 6; i++) mib_mac[i] = (uint8_t)m[i];
+    if (f) fclose(f);
+    if (mib_mac[0]) return;
+    FILE *r = fopen("/dev/urandom", "rb");
+    if (!r || fread(mib_mac, 1, 6, r) != 6) for (int i = 0; i < 6; i++) mib_mac[i] = (uint8_t)rand();
+    if (r) fclose(r);
+    mib_mac[0] = (uint8_t)((mib_mac[0] & 0xFC) | 0x02);   // unicast, locally administered
+    if ((f = fopen(path, "w"))) {
+        fprintf(f, "%02x:%02x:%02x:%02x:%02x:%02x\n", mib_mac[0], mib_mac[1], mib_mac[2], mib_mac[3], mib_mac[4], mib_mac[5]);
+        fclose(f);
+    }
+}
+// The agent's view, in OID order.
+static const struct { uint32_t n, ids[12]; int kind; } mib[] = {
+    {9, {1, 3, 6, 1, 2, 1, 2, 1, 0}, 0},             // ifNumber.0 = 1
+    {11, {1, 3, 6, 1, 2, 1, 2, 2, 1, 1, 1}, 1},      // ifIndex.1 = 1
+    {11, {1, 3, 6, 1, 2, 1, 2, 2, 1, 3, 1}, 2},      // ifType.1 = ethernetCsmacd (6)
+    {11, {1, 3, 6, 1, 2, 1, 2, 2, 1, 6, 1}, 3},      // ifPhysAddress.1
+};
+static int oid_cmp_host(uint32_t a, const uint32_t *ids, uint32_t n) {   // guest OID vs host OID
+    uint32_t la = LD32(a), pa = LD32(a + 4);
+    for (uint32_t i = 0; i < la && i < n; i++) {
+        uint32_t x = LD32(pa + 4 * i);
+        if (x != ids[i]) return x < ids[i] ? -1 : 1;
+    }
+    return la < n ? -1 : la > n ? 1 : 0;
+}
+static void imp_SnmpExtensionInit(Cpu *c) {   // (timeZeroReference, HANDLE *pollForTrapEvent, AsnObjectIdentifier *supportedView)
+    load_mac();
+    if (ARG(1)) ST32(ARG(1), 0);
+    if (ARG(2)) { static const uint32_t view[] = {1, 3, 6, 1, 2, 1}; oid_alloc(ARG(2), view, 6); }
+    W32(EAX, 1);
+}
+static void imp_SnmpExtensionInitEx(Cpu *c) { if (ARG(0)) { ST32(ARG(0), 0); ST32(ARG(0) + 4, 0); } W32(EAX, 0); }
+static void imp_SnmpExtensionTrap(Cpu *c) { W32(EAX, 0); }
+static void imp_SnmpExtensionQuery(Cpu *c) {   // (requestType, SnmpVarBindList *, AsnInteger *errorStatus, AsnInteger *errorIndex)
+    load_mac();
+    uint32_t type = ARG(0) & 0xFF, list = LD32(ARG(1)), len = LD32(ARG(1) + 4), status = 0, index = 0;
+    for (uint32_t i = 0; i < len && !status; i++) {
+        uint32_t vb = list + 24 * i;
+        int k = -1;
+        for (int e = 0; e < (int)(sizeof mib / sizeof *mib); e++) {
+            int d = oid_cmp_host(vb, mib[e].ids, mib[e].n);
+            if (type == SNMP_GETNEXT ? d < 0 : d == 0) { k = e; break; }
+        }
+        if (k < 0) { status = SNMP_ERR_NOSUCHNAME; index = i + 1; break; }
+        if (type == SNMP_GETNEXT) { if (LD32(vb + 4)) guest_free(LD32(vb + 4)); oid_alloc(vb, mib[k].ids, mib[k].n); }
+        free_any(vb + 8);
+        if (mib[k].kind == 3) {
+            uint32_t p = guest_alloc(6);
+            memcpy(G + p, mib_mac, 6);
+            ST8(vb + 8, ASN_OCTETSTRING); ST32(vb + 12, p); ST32(vb + 16, 6); ST32(vb + 20, 1);
+        } else {
+            ST8(vb + 8, ASN_INTEGER); ST32(vb + 12, mib[k].kind == 2 ? 6u : 1u);
+        }
+    }
+    if (ARG(2)) ST32(ARG(2), status);
+    if (ARG(3)) ST32(ARG(3), index);
+    W32(EAX, 1);
+}
 
 // ---- shell ---------------------------------------------------------------------------------
 static void imp_ShellExecuteA(Cpu *c) {
@@ -100,9 +207,13 @@ const ImportDef misc_imports[] = {
     {"ADVAPI32.DLL!CryptVerifySignatureA", 6, crypt_fail},
     {"ADVAPI32.DLL!InitializeSecurityDescriptor", 2, imp_InitializeSecurityDescriptor},
     {"ADVAPI32.DLL!SetSecurityDescriptorDacl", 4, imp_SetSecurityDescriptorDacl},
-    {"SNMPAPI.DLL!SnmpUtilOidCpy", 2, imp_Snmp_fail},
-    {"SNMPAPI.DLL!SnmpUtilOidNCmp", 3, imp_Snmp_fail},
+    {"SNMPAPI.DLL!SnmpUtilOidCpy", 2, imp_SnmpUtilOidCpy},
+    {"SNMPAPI.DLL!SnmpUtilOidNCmp", 3, imp_SnmpUtilOidNCmp},
     {"SNMPAPI.DLL!SnmpUtilVarBindFree", 1, imp_SnmpUtilVarBindFree},
+    {"INETMIB1.DLL!SnmpExtensionInit", 3, imp_SnmpExtensionInit},
+    {"INETMIB1.DLL!SnmpExtensionInitEx", 1, imp_SnmpExtensionInitEx},
+    {"INETMIB1.DLL!SnmpExtensionQuery", 4, imp_SnmpExtensionQuery},
+    {"INETMIB1.DLL!SnmpExtensionTrap", 5, imp_SnmpExtensionTrap},
     {"SHELL32.DLL!ShellExecuteA", 6, imp_ShellExecuteA},
     {"WSOCK32.DLL!WSAStartup", 2, imp_WSAStartup},
     {"WSOCK32.DLL!WSACleanup", 0, imp_WSACleanup},

@@ -413,23 +413,50 @@ const ImportDef user_imports[] = {
 // ---- platform input ---------------------------------------------------------------------------
 // Pointer in client coordinates of the main window; button 0 = move only, 1 = left (down/up).
 extern uint8_t di_mouse_buttons[8];
+extern int32_t di_mouse_dx, di_mouse_dy;
+// A touch moves the cursor and presses in the same instant; the game would act on whatever was
+// highlighted before the move. So a press waits two frames after the move, and a release waits
+// until the press has been held for two frames (input_frame runs this clock).
+static int press_wait = -1, release_wait = -1, press_held;
+static uint32_t press_lp;
+static void mouse_button(int down) {
+    uint32_t h = main_hwnd();
+    di_mouse_buttons[0] = down ? 0x80 : 0;
+    if (h) post_message(h, down ? 0x0201 : 0x0202, down ? 1 : 0, press_lp);   // WM_LBUTTONDOWN / UP
+}
+static void pointer_frame(void) {
+    if (press_wait > 0 && --press_wait == 0) { press_wait = -1; mouse_button(1); press_held = 0; }
+    else if (press_wait < 0 && di_mouse_buttons[0]) press_held++;
+    if (release_wait >= 0 && press_wait < 0 && press_held >= 2) { release_wait = -1; mouse_button(0); }
+}
 void input_pointer(int cx, int cy, int button, int down) {
     uint32_t h = main_hwnd();
     Window *w = h ? win(h) : NULL;
-    cursor_x = cx + (w ? w->x : 0); cursor_y = cy + (w ? w->y : 0);
+    int nx = cx + (w ? w->x : 0), ny = cy + (w ? w->y : 0);
+    di_mouse_dx += nx - cursor_x; di_mouse_dy += ny - cursor_y;   // DirectInput mice report motion
+    cursor_x = nx; cursor_y = ny;
     uint32_t lp = (uint32_t)(cx & 0xFFFF) | (uint32_t)(cy & 0xFFFF) << 16;
     if (!h) return;
+    press_lp = lp;
     if (button == 1) {
-        di_mouse_buttons[0] = down ? 0x80 : 0;
-        post_message(h, down ? 0x0201 : 0x0202, down ? 1 : 0, lp);   // WM_LBUTTONDOWN / UP
+        if (down) { press_wait = 2; release_wait = -1; }
+        else release_wait = 0;
     } else post_message(h, 0x0200, di_mouse_buttons[0] ? 1 : 0, lp);   // WM_MOUSEMOVE
 }
 static uint32_t char_q[64], char_lp[64];
 static int char_head, char_tail;
 // Keyboard: DirectInput state + WM_KEYDOWN/UP (+ WM_CHAR for text) to the main window.
 extern uint8_t di_keys[256], di_keys_latch[256];
+extern uint64_t di_keys_until[256];
 void input_key(int dik, int vk, int ch, int down) {
-    if (dik > 0 && dik < 256) { di_keys[dik] = down ? 0x80 : 0; if (down) di_keys_latch[dik] = 0x80; }
+    if (dik > 0 && dik < 256) {
+        di_keys[dik] = down ? 0x80 : 0;
+        if (down) {
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+            di_keys_latch[dik] = 0x80;
+            di_keys_until[dik] = (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000 + 80;
+        }
+    }
     uint32_t h = main_hwnd();
     if (!h) return;
     uint32_t lp = 1u | (uint32_t)(dik & 0x7F) << 16 | (dik & 0x80 ? 1u << 24 : 0) | (down ? 0 : 0xC0000000u);
@@ -442,6 +469,7 @@ void input_key(int dik, int vk, int ch, int down) {
 }
 void input_frame(void) {   // called once per Present
     text_input_frame();
+    pointer_frame();
     uint32_t h = main_hwnd();
     pthread_mutex_lock(&qlock);
     int have = char_head != char_tail;

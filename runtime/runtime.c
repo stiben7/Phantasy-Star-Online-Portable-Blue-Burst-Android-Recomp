@@ -185,6 +185,13 @@ void guest_call(Cpu *c, uint32_t t) {
     }
     if (t >= IMPORT_BASE && t < IMPORT_BASE + 16u * (uint32_t)nimports && !(t & 15)) { call_import(c, (t - IMPORT_BASE) / 16); return; }
     if (seh_try_resume(c, t)) return;                       // longjmps; returns only if not a resume point
+    // MSVC exception-handler thunks (mov eax, FuncInfo ; jmp __CxxFrameHandler) sit in a data section,
+    // outside the recompiled .text: execute those two instructions.
+    if (t >= 0x8CC000 && t < 0x8F8000 && G[t] == 0xB8 && G[t + 5] == 0xE9) {
+        W32(EAX, LD32(t + 1));
+        guest_call(c, t + 10 + LD32(t + 6));
+        return;
+    }
     if (t >= 0x401000 && t < 0x8EC000) {                    // .text: code Ghidra didn't make a function
         fprintf(stderr, "guest_call: no recompiled function at code address %08x\n", t);
         abort();

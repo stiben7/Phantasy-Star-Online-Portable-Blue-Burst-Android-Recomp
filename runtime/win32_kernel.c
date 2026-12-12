@@ -425,7 +425,7 @@ static void imp_SetEnvironmentVariableA(Cpu *c) { W32(EAX, 1); }
 #define SYSMOD_BASE 0x7F000000u
 static const char *fake_modules[] = {"KERNEL32.DLL", "USER32.DLL", "GDI32.DLL", "ADVAPI32.DLL", "D3D8.DLL", "DINPUT8.DLL",
                                      "DSOUND.DLL", "WSOCK32.DLL", "WS2_32.DLL", "WINMM.DLL", "IMM32.DLL", "SHELL32.DLL",
-                                     "SNMPAPI.DLL", "NTDLL.DLL"};
+                                     "SNMPAPI.DLL", "NTDLL.DLL", "INETMIB1.DLL"};
 enum { NMOD = sizeof fake_modules / sizeof *fake_modules, SYSMOD_SIZE = 0x10000 };
 static uint8_t sysmod_built[NMOD];
 static pthread_mutex_t sysmod_lock = PTHREAD_MUTEX_INITIALIZER;

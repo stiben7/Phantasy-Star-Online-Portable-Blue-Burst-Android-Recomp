@@ -133,7 +133,7 @@ static int key_char(int device, int ak, int meta) {   // KeyCharacterMap.load(de
 
 static int input_trace;
 static void key_full(int ak, int down, int ch) {
-    if (input_trace) fprintf(stderr, "[input] key %d %s char %d dik %x\n", ak, down ? "down" : "up", ch, ak >= 0 && ak < 512 ? keymap[ak].dik : 0);
+    if (input_trace) fprintf(stderr, "[input] key %d %s%s dik %x\n", ak, down ? "down" : "up", ch ? " (char)" : "", ak >= 0 && ak < 512 ? keymap[ak].dik : 0);
     int dik = ak >= 0 && ak < 512 ? keymap[ak].dik : 0, vk = ak >= 0 && ak < 512 ? keymap[ak].vk : 0;
     if (!dik && !ch) return;
     if (ak >= AKEYCODE_BUTTON_A && ak <= AKEYCODE_BUTTON_MODE) ch = vk == 0x0D ? 0x0D : 0;   // pads don't type
@@ -146,7 +146,7 @@ JNIEXPORT void JNICALL Java_com_psobb_port_PsoActivity_nativeText(JNIEnv *e, jcl
     jsize n = (*e)->GetStringLength(e, s);
     for (jsize i = 0; i < n; i++) {
         int ch = u[i];
-        if (input_trace) fprintf(stderr, "[input] ime char %d\n", ch);
+        if (input_trace) fprintf(stderr, "[input] ime char\n");   // never the character: it may be a password
         if (ch == '\n') { key_full(AKEYCODE_ENTER, 1, 0); key_full(AKEYCODE_ENTER, 0, 0); }
         else input_key(0, 0, ch, 1);
     }

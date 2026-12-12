@@ -1,5 +1,6 @@
 // DirectInput 8: keyboard and mouse devices fed from host-side state (set by the platform layer).
 // No game controllers are enumerated yet.
+#include <time.h>
 #include "com.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,6 +8,7 @@
 
 uint8_t di_keys[256];                         // DIK_* scan codes, 0x80 = down
 uint8_t di_keys_latch[256];                   // pressed since the last poll (a tap shorter than a frame)
+uint64_t di_keys_until[256];                  // a tap stays down until this time (ms), so menus see it
 int32_t di_mouse_dx, di_mouse_dy, di_mouse_dz;
 uint8_t di_mouse_buttons[8];
 
@@ -37,7 +39,12 @@ static void dev_GetDeviceState(Cpu *c) {
     DiDevice *d = com_host(ARG(0)); uint32_t n = ARG(1), p = ARG(2);
     memset(G + p, 0, n);
     if (d->kind == DEV_KEYBOARD) {
-        for (uint32_t i = 0; i < n && i < 256; i++) { G[p + i] = di_keys[i] | di_keys_latch[i]; di_keys_latch[i] = 0; }
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t now = (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+        for (uint32_t i = 0; i < n && i < 256; i++) {
+            G[p + i] = di_keys[i] | di_keys_latch[i] | (di_keys_until[i] > now ? 0x80 : 0);
+            di_keys_latch[i] = 0;
+        }
     }
     else {
         ST32(p, (uint32_t)di_mouse_dx); ST32(p + 4, (uint32_t)di_mouse_dy); ST32(p + 8, (uint32_t)di_mouse_dz);

@@ -4,7 +4,7 @@
 # usage: ./build_apk.sh [gen dir]   -> build/psobb.apk
 set -e
 GEN=${1:-gen/all}
-SDK=${ANDROID_SDK:-/c/Users/wehng/AppData/Local/Android/Sdk}
+SDK=${ANDROID_SDK:-$HOME/AppData/Local/Android/Sdk}
 BT=$SDK/build-tools/36.0.0
 NDKROOT=$SDK/ndk/27.2.12479018
 NDK=$NDKROOT/toolchains/llvm/prebuilt/windows-x86_64/bin

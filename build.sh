@@ -3,7 +3,7 @@
 # usage: ./build.sh <gen dir> <output binary> <main .c> [-O level]
 set -e
 GEN=$1; OUT=$2; MAIN=$3; OPT=${4:--O2}
-NDK=${NDK:-/c/Users/wehng/AppData/Local/Android/Sdk/ndk/27.2.12479018/toolchains/llvm/prebuilt/windows-x86_64/bin}
+NDK=${NDK:-${ANDROID_SDK:-$HOME/AppData/Local/Android/Sdk}/ndk/27.2.12479018/toolchains/llvm/prebuilt/windows-x86_64/bin}
 CC="$NDK/clang.exe --target=aarch64-linux-android30"
 OBJ=build/obj/$(basename "$GEN"); mkdir -p "$OBJ"
 CFLAGS="$OPT -Iruntime -I$GEN -w -fwrapv -fno-strict-aliasing"

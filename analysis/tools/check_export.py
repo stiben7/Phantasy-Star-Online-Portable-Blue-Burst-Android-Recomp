@@ -1,5 +1,6 @@
 import gzip, sys, pefile, capstone
-pe=pefile.PE('D:/Games/PSOBB-NativeTest/PsoBB.exe',fast_load=True)
+import os
+pe=pefile.PE(os.environ.get('PSOBB_EXE', 'game/PsoBB.exe'),fast_load=True)   # the patched game exe
 d=pe.__data__; off=lambda va: pe.get_offset_from_rva(va-0x400000)
 md=capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
 bad=[]; gapf=set(); n=0; fn=None; body=[]; cov=set()

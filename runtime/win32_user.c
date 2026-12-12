@@ -267,3 +267,28 @@ const ImportDef user_imports[] = {
     {"GDI32.DLL!ExtTextOutW", 8, imp_ExtTextOutW},
     {0, 0, 0},
 };
+
+// ---- platform input ---------------------------------------------------------------------------
+// Pointer in client coordinates of the main window; button 0 = move only, 1 = left (down/up).
+extern uint8_t di_mouse_buttons[8];
+void input_pointer(int cx, int cy, int button, int down) {
+    uint32_t h = main_hwnd();
+    Window *w = h ? win(h) : NULL;
+    cursor_x = cx + (w ? w->x : 0); cursor_y = cy + (w ? w->y : 0);
+    uint32_t lp = (uint32_t)(cx & 0xFFFF) | (uint32_t)(cy & 0xFFFF) << 16;
+    if (!h) return;
+    if (button == 1) {
+        di_mouse_buttons[0] = down ? 0x80 : 0;
+        post_message(h, down ? 0x0201 : 0x0202, down ? 1 : 0, lp);   // WM_LBUTTONDOWN / UP
+    } else post_message(h, 0x0200, di_mouse_buttons[0] ? 1 : 0, lp);   // WM_MOUSEMOVE
+}
+// Keyboard: DirectInput state + WM_KEYDOWN/UP (+ WM_CHAR for text) to the main window.
+extern uint8_t di_keys[256], di_keys_latch[256];
+void input_key(int dik, int vk, int ch, int down) {
+    if (dik > 0 && dik < 256) { di_keys[dik] = down ? 0x80 : 0; if (down) di_keys_latch[dik] = 0x80; }
+    uint32_t h = main_hwnd();
+    if (!h) return;
+    uint32_t lp = 1u | (uint32_t)(dik & 0x7F) << 16 | (dik & 0x80 ? 1u << 24 : 0) | (down ? 0 : 0xC0000000u);
+    if (vk) post_message(h, down ? 0x0100 : 0x0101, (uint32_t)vk, lp);
+    if (down && ch) post_message(h, 0x0102, (uint32_t)ch, lp);
+}

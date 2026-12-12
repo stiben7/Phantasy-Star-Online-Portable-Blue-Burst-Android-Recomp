@@ -17,16 +17,59 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <pthread.h>
 #include <time.h>
 
 static EGLDisplay dpy = EGL_NO_DISPLAY;
-static EGLSurface win_surface = EGL_NO_SURFACE;
+static EGLSurface win_surface = EGL_NO_SURFACE, pb_surface = EGL_NO_SURFACE;
 static EGLContext ctx = EGL_NO_CONTEXT;
+static EGLConfig cfg;
 static int surf_w, surf_h;
 static unsigned stream_vbo, stream_ibo, vao;
 static int dump_every;
 static const char *dump_dir = "frames";
 void *android_window;   // ANativeWindow*, set by the platform layer; NULL = offscreen pbuffer
+
+// The platform thread hands windows over with gl_set_window; the GL thread switches surfaces at the
+// next Present. When a window goes away the platform waits (briefly) until the GL thread let go of it.
+static pthread_mutex_t win_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t win_cond = PTHREAD_COND_INITIALIZER;
+static int win_gen, win_gen_seen;
+int gl_view[4];          // where the back buffer lands on the window: x, y (top-left origin), w, h
+int gl_bb_w = 640, gl_bb_h = 480;
+
+void gl_set_window(void *w) {
+    pthread_mutex_lock(&win_lock);
+    android_window = w;
+    int gen = ++win_gen;
+    if (ctx != EGL_NO_CONTEXT) {   // wait for the GL thread, but not forever (it may not be presenting)
+        struct timespec t; clock_gettime(CLOCK_REALTIME, &t); t.tv_sec += 1;
+        while (win_gen_seen != gen && pthread_cond_timedwait(&win_cond, &win_lock, &t) == 0) {}
+    }
+    pthread_mutex_unlock(&win_lock);
+}
+
+static void switch_window(void) {   // GL thread
+    pthread_mutex_lock(&win_lock);
+    if (win_gen_seen != win_gen) {
+        eglMakeCurrent(dpy, pb_surface, pb_surface, ctx);
+        if (win_surface != EGL_NO_SURFACE && win_surface != pb_surface) eglDestroySurface(dpy, win_surface);
+        win_surface = pb_surface;
+        if (android_window) {
+            EGLSurface s = eglCreateWindowSurface(dpy, cfg, (EGLNativeWindowType)android_window, NULL);
+            if (s != EGL_NO_SURFACE) win_surface = s;
+            else fprintf(stderr, "[gl] eglCreateWindowSurface failed %x\n", eglGetError());
+        }
+        eglMakeCurrent(dpy, win_surface, win_surface, ctx);
+        eglQuerySurface(dpy, win_surface, EGL_WIDTH, &surf_w);
+        eglQuerySurface(dpy, win_surface, EGL_HEIGHT, &surf_h);
+        eglSwapInterval(dpy, win_surface == pb_surface ? 0 : 1);
+        fprintf(stderr, "[gl] now presenting to %s %dx%d\n", win_surface == pb_surface ? "pbuffer" : "window", surf_w, surf_h);
+        win_gen_seen = win_gen;
+        pthread_cond_broadcast(&win_cond);
+    }
+    pthread_mutex_unlock(&win_lock);
+}
 
 static float f32u(uint32_t v) { float f; memcpy(&f, &v, 4); return f; }
 static int on_gl_thread(void) {
@@ -215,20 +258,19 @@ int gl_init(Device *d) {
     if (ctx == EGL_NO_CONTEXT) {
         dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
         if (!eglInitialize(dpy, NULL, NULL)) { fprintf(stderr, "[gl] eglInitialize failed\n"); return -1; }
-        EGLint ca[] = {EGL_SURFACE_TYPE, android_window ? EGL_WINDOW_BIT : EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+        EGLint ca[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
                        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
-        EGLConfig cfg; EGLint n;
+        EGLint n;
         if (!eglChooseConfig(dpy, ca, &cfg, 1, &n) || n < 1) { fprintf(stderr, "[gl] no EGL config\n"); return -1; }
-        if (android_window) win_surface = eglCreateWindowSurface(dpy, cfg, (EGLNativeWindowType)android_window, NULL);
-        else { EGLint pa[] = {EGL_WIDTH, d->bb_w, EGL_HEIGHT, d->bb_h, EGL_NONE}; win_surface = eglCreatePbufferSurface(dpy, cfg, pa); }
+        EGLint pa[] = {EGL_WIDTH, d->bb_w, EGL_HEIGHT, d->bb_h, EGL_NONE};
+        pb_surface = win_surface = eglCreatePbufferSurface(dpy, cfg, pa);
         EGLint xa[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 2, EGL_NONE};
         ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, xa);
         if (!eglMakeCurrent(dpy, win_surface, win_surface, ctx)) { fprintf(stderr, "[gl] eglMakeCurrent failed %x\n", eglGetError()); return -1; }
-        eglQuerySurface(dpy, win_surface, EGL_WIDTH, &surf_w);
-        eglQuerySurface(dpy, win_surface, EGL_HEIGHT, &surf_h);
+        surf_w = d->bb_w; surf_h = d->bb_h;
         eglSwapInterval(dpy, 0);
-        fprintf(stderr, "[gl] %s / %s, surface %dx%d%s\n", glGetString(GL_RENDERER), glGetString(GL_VERSION), surf_w, surf_h,
-                android_window ? "" : " (offscreen)");
+        fprintf(stderr, "[gl] %s / %s\n", glGetString(GL_RENDERER), glGetString(GL_VERSION));
+        switch_window();
         glGenBuffers(1, &stream_vbo); glGenBuffers(1, &stream_ibo);
         glGenVertexArrays(1, &vao); glBindVertexArray(vao);
     }
@@ -848,12 +890,23 @@ void gl_present(Device *d) {
         write_png(path, px, d->bb_w, d->bb_h);
         free(px);
     }
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)fbo);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-    glDisable(GL_SCISSOR_TEST);
-    glColorMask(1, 1, 1, 1);
-    glBlitFramebuffer(0, 0, d->bb_w, d->bb_h, 0, surf_h, surf_w, 0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
-    eglSwapBuffers(dpy, win_surface);
+    switch_window();
+    gl_bb_w = d->bb_w; gl_bb_h = d->bb_h;
+    if (win_surface != pb_surface) {   // aspect-fit, black bars
+        int w = surf_w, h = surf_h;
+        if ((long)w * d->bb_h > (long)h * d->bb_w) w = (int)((long)h * d->bb_w / d->bb_h);
+        else h = (int)((long)w * d->bb_h / d->bb_w);
+        int x = (surf_w - w) / 2, y = (surf_h - h) / 2;
+        gl_view[0] = x; gl_view[1] = y; gl_view[2] = w; gl_view[3] = h;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(1, 1, 1, 1);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glBlitFramebuffer(0, 0, d->bb_w, d->bb_h, x, surf_h - y, x + w, surf_h - y - h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        eglSwapBuffers(dpy, win_surface);
+    }
     static struct timespec t0;
     static unsigned last_frame;
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);

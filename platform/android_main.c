@@ -1,0 +1,201 @@
+// Android NativeActivity platform layer: window, input, logging, and the game thread.
+// Game files live in the app's external files dir: /sdcard/Android/data/<package>/files/game
+// (PsoBB.exe = the patched PsoBB_clean.exe, plus data/ etc.). Optional keymap.txt there:
+// lines "<android keycode> <DIK hex> <VK hex>" override the gamepad/keyboard defaults below.
+#include <android/log.h>
+#include <android/window.h>
+#include <android_native_app_glue.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+int game_main(const char *exe, const char *root);
+void gl_set_window(void *w);
+void input_pointer(int cx, int cy, int button, int down);
+void input_key(int dik, int vk, int ch, int down);
+extern int gl_view[4], gl_bb_w, gl_bb_h;
+
+// ---- logging: stdout/stderr -> logcat and files/log.txt --------------------------------------
+static FILE *logfile;
+static void *log_thread(void *arg) {
+    int fd = (int)(intptr_t)arg;
+    char buf[4096], line[4096]; size_t n = 0;
+    ssize_t r;
+    while ((r = read(fd, buf, sizeof buf)) > 0) {
+        if (logfile) { fwrite(buf, 1, (size_t)r, logfile); fflush(logfile); }
+        for (ssize_t i = 0; i < r; i++) {
+            if (buf[i] == '\n' || n == sizeof line - 1) { line[n] = 0; __android_log_write(ANDROID_LOG_INFO, "psobb", line); n = 0; }
+            if (buf[i] != '\n') line[n++] = buf[i];
+        }
+    }
+    return NULL;
+}
+static void start_logging(const char *dir) {
+    char path[512]; snprintf(path, sizeof path, "%s/log.txt", dir);
+    logfile = fopen(path, "w");
+    int p[2]; pipe(p);
+    dup2(p[1], 1); dup2(p[1], 2);
+    setvbuf(stdout, NULL, _IONBF, 0); setvbuf(stderr, NULL, _IONBF, 0);
+    pthread_t t; pthread_create(&t, NULL, log_thread, (void *)(intptr_t)p[0]); pthread_detach(t);
+}
+
+// ---- key mapping -------------------------------------------------------------------------------
+typedef struct { short dik, vk; } KeyMap;
+static KeyMap keymap[512];
+static void map(int ak, int dik, int vk) { if (ak >= 0 && ak < 512) keymap[ak] = (KeyMap){(short)dik, (short)vk}; }
+static void default_keymap(void) {
+    static const char letters[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    static const short dik_letter[26] = {0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+                                         0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C};
+    for (int i = 0; i < 26; i++) map(AKEYCODE_A + i, dik_letter[i], letters[i]);
+    for (int i = 1; i <= 9; i++) map(AKEYCODE_0 + i, 0x01 + i, '0' + i);
+    map(AKEYCODE_0, 0x0B, '0');
+    for (int i = 0; i < 10; i++) map(AKEYCODE_F1 + i, 0x3B + i, 0x70 + i);
+    map(AKEYCODE_F11, 0x57, 0x7A); map(AKEYCODE_F12, 0x58, 0x7B);
+    map(AKEYCODE_ENTER, 0x1C, 0x0D); map(AKEYCODE_NUMPAD_ENTER, 0x9C, 0x0D);
+    map(AKEYCODE_ESCAPE, 0x01, 0x1B); map(AKEYCODE_BACK, 0x01, 0x1B);
+    map(AKEYCODE_SPACE, 0x39, 0x20); map(AKEYCODE_DEL, 0x0E, 0x08); map(AKEYCODE_TAB, 0x0F, 0x09);
+    map(AKEYCODE_SHIFT_LEFT, 0x2A, 0x10); map(AKEYCODE_SHIFT_RIGHT, 0x36, 0x10);
+    map(AKEYCODE_CTRL_LEFT, 0x1D, 0x11); map(AKEYCODE_CTRL_RIGHT, 0x9D, 0x11);
+    map(AKEYCODE_DPAD_UP, 0xC8, 0x26); map(AKEYCODE_DPAD_DOWN, 0xD0, 0x28);
+    map(AKEYCODE_DPAD_LEFT, 0xCB, 0x25); map(AKEYCODE_DPAD_RIGHT, 0xCD, 0x27);
+    map(AKEYCODE_DPAD_CENTER, 0x1C, 0x0D);
+    // gamepad (a guess at PSO BB's keyboard defaults; override in keymap.txt)
+    map(AKEYCODE_BUTTON_A, 0x1C, 0x0D);       // Enter: confirm / talk
+    map(AKEYCODE_BUTTON_B, 0x01, 0x1B);       // Escape: cancel
+    map(AKEYCODE_BUTTON_X, 0x2C, 'Z');        // action palette 1
+    map(AKEYCODE_BUTTON_Y, 0x2D, 'X');        // action palette 2
+    map(AKEYCODE_BUTTON_R1, 0x2E, 'C');       // action palette 3
+    map(AKEYCODE_BUTTON_L1, 0x1D, 0x11);      // Ctrl: palette switch
+    map(AKEYCODE_BUTTON_R2, 0x2A, 0x10);      // Shift
+    map(AKEYCODE_BUTTON_L2, 0x39, 0x20);      // Space
+    map(AKEYCODE_BUTTON_START, 0x1C, 0x0D);
+    map(AKEYCODE_BUTTON_SELECT, 0x01, 0x1B);
+}
+static void load_keymap(const char *dir) {
+    char path[512]; snprintf(path, sizeof path, "%s/keymap.txt", dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[128]; int n = 0;
+    while (fgets(line, sizeof line, f)) {
+        int ak; unsigned dik, vk = 0;
+        if (line[0] != '#' && sscanf(line, "%d %x %x", &ak, &dik, &vk) >= 2) { map(ak, (int)dik, (int)vk); n++; }
+    }
+    fclose(f);
+    fprintf(stderr, "[input] keymap.txt: %d entries\n", n);
+}
+
+static void key(int ak, int down, int shift) {
+    if (ak < 0 || ak >= 512 || !keymap[ak].dik) return;
+    int ch = 0, vk = keymap[ak].vk;
+    if (ak >= AKEYCODE_A && ak <= AKEYCODE_Z) ch = shift ? vk : vk + 32;
+    else if (ak >= AKEYCODE_0 && ak <= AKEYCODE_9) ch = vk;
+    else if (vk == 0x20 || vk == 0x0D || vk == 0x08) ch = vk;
+    if (ak >= AKEYCODE_BUTTON_A && ak <= AKEYCODE_BUTTON_MODE) ch = vk == 0x0D ? 0x0D : 0;   // pads don't type
+    input_key(keymap[ak].dik, vk, ch, down);
+}
+
+// analog stick / hat -> arrow keys
+static int axis_state[4];   // left, right, up, down held
+static void axis_keys(float x, float y) {
+    int want[4] = {x < -0.5f, x > 0.5f, y < -0.5f, y > 0.5f};
+    static const int ak[4] = {AKEYCODE_DPAD_LEFT, AKEYCODE_DPAD_RIGHT, AKEYCODE_DPAD_UP, AKEYCODE_DPAD_DOWN};
+    for (int i = 0; i < 4; i++) if (want[i] != axis_state[i]) { axis_state[i] = want[i]; key(ak[i], want[i], 0); }
+}
+static int trig_state[2];
+static void trigger(int i, float v, int ak) { int d = v > 0.5f; if (d != trig_state[i]) { trig_state[i] = d; key(ak, d, 0); } }
+
+static void pointer(float x, float y, int button, int down) {
+    if (gl_view[2] <= 0 || gl_view[3] <= 0) return;
+    int cx = (int)((x - (float)gl_view[0]) * (float)gl_bb_w / (float)gl_view[2]);
+    int cy = (int)((y - (float)gl_view[1]) * (float)gl_bb_h / (float)gl_view[3]);
+    if (cx < 0) cx = 0; if (cy < 0) cy = 0;
+    if (cx >= gl_bb_w) cx = gl_bb_w - 1; if (cy >= gl_bb_h) cy = gl_bb_h - 1;
+    input_pointer(cx, cy, button, down);
+}
+
+static int32_t on_input(struct android_app *app, AInputEvent *e) {
+    int type = AInputEvent_getType(e), src = AInputEvent_getSource(e);
+    if (type == AINPUT_EVENT_TYPE_KEY) {
+        int a = AKeyEvent_getAction(e);
+        if (a == AKEY_EVENT_ACTION_MULTIPLE) return 1;
+        if (AKeyEvent_getRepeatCount(e) > 0 && a == AKEY_EVENT_ACTION_DOWN) return 1;
+        int ak = AKeyEvent_getKeyCode(e);
+        if (ak == AKEYCODE_VOLUME_UP || ak == AKEYCODE_VOLUME_DOWN) return 0;
+        key(ak, a == AKEY_EVENT_ACTION_DOWN, (AKeyEvent_getMetaState(e) & AMETA_SHIFT_ON) != 0);
+        return 1;
+    }
+    if (type != AINPUT_EVENT_TYPE_MOTION) return 0;
+    if ((src & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK) {
+        float x = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_X, 0), y = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_Y, 0);
+        float hx = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_HAT_X, 0), hy = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_HAT_Y, 0);
+        axis_keys(x + hx, y + hy);
+        float lt = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_LTRIGGER, 0) + AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_BRAKE, 0);
+        float rt = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_RTRIGGER, 0) + AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_GAS, 0);
+        trigger(0, lt, AKEYCODE_BUTTON_L2); trigger(1, rt, AKEYCODE_BUTTON_R2);
+        return 1;
+    }
+    int a = AMotionEvent_getAction(e) & AMOTION_EVENT_ACTION_MASK;
+    float x = AMotionEvent_getX(e, 0), y = AMotionEvent_getY(e, 0);
+    if (a == AMOTION_EVENT_ACTION_DOWN) { pointer(x, y, 0, 0); pointer(x, y, 1, 1); }
+    else if (a == AMOTION_EVENT_ACTION_MOVE || a == AMOTION_EVENT_ACTION_HOVER_MOVE) pointer(x, y, 0, 0);
+    else if (a == AMOTION_EVENT_ACTION_UP || a == AMOTION_EVENT_ACTION_CANCEL) pointer(x, y, 1, 0);
+    return 1;
+}
+
+// ---- game thread -------------------------------------------------------------------------------
+static char game_dir[512], exe_path[600];
+static void *game_thread(void *arg) {
+    int r = game_main(exe_path, game_dir);
+    fprintf(stderr, "[android] game exited with %d\n", r);
+    fflush(NULL);
+    _exit(r);
+}
+static int started;
+
+static void on_cmd(struct android_app *app, int32_t cmd) {
+    switch (cmd) {
+    case APP_CMD_INIT_WINDOW:
+        if (!app->window) break;
+        gl_set_window(app->window);
+        if (!started) {
+            started = 1;
+            if (access(exe_path, R_OK)) {
+                fprintf(stderr, "[android] %s not found: push the game folder there (see README)\n", exe_path);
+                ANativeActivity_finish(app->activity);
+                break;
+            }
+            pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 64 << 20);
+            pthread_t t; pthread_create(&t, &at, game_thread, NULL);
+            pthread_attr_destroy(&at);
+        }
+        break;
+    case APP_CMD_TERM_WINDOW:
+        gl_set_window(NULL);
+        break;
+    }
+}
+
+void android_main(struct android_app *app) {
+    const char *base = app->activity->externalDataPath;
+    if (!base) base = app->activity->internalDataPath;
+    snprintf(game_dir, sizeof game_dir, "%s/game", base);
+    snprintf(exe_path, sizeof exe_path, "%s/PsoBB.exe", game_dir);
+    start_logging(base);
+    fprintf(stderr, "[android] files dir %s\n", base);
+    default_keymap();
+    load_keymap(game_dir);
+    ANativeActivity_setWindowFlags(app->activity, AWINDOW_FLAG_KEEP_SCREEN_ON | AWINDOW_FLAG_FULLSCREEN, 0);
+    app->onAppCmd = on_cmd;
+    app->onInputEvent = on_input;
+    for (;;) {
+        int events; struct android_poll_source *src;
+        while (ALooper_pollOnce(-1, NULL, &events, (void **)&src) >= 0) {
+            if (src) src->process(app, src);
+            if (app->destroyRequested) { fprintf(stderr, "[android] destroy requested\n"); fflush(NULL); _exit(0); }
+        }
+    }
+}

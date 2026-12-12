@@ -6,6 +6,7 @@
 #include <string.h>
 
 uint8_t di_keys[256];                         // DIK_* scan codes, 0x80 = down
+uint8_t di_keys_latch[256];                   // pressed since the last poll (a tap shorter than a frame)
 int32_t di_mouse_dx, di_mouse_dy, di_mouse_dz;
 uint8_t di_mouse_buttons[8];
 
@@ -35,7 +36,9 @@ static void dev_Unacquire(Cpu *c) { DiDevice *d = com_host(ARG(0)); d->acquired 
 static void dev_GetDeviceState(Cpu *c) {
     DiDevice *d = com_host(ARG(0)); uint32_t n = ARG(1), p = ARG(2);
     memset(G + p, 0, n);
-    if (d->kind == DEV_KEYBOARD) memcpy(G + p, di_keys, n < 256 ? n : 256);
+    if (d->kind == DEV_KEYBOARD) {
+        for (uint32_t i = 0; i < n && i < 256; i++) { G[p + i] = di_keys[i] | di_keys_latch[i]; di_keys_latch[i] = 0; }
+    }
     else {
         ST32(p, (uint32_t)di_mouse_dx); ST32(p + 4, (uint32_t)di_mouse_dy); ST32(p + 8, (uint32_t)di_mouse_dz);
         memcpy(G + p + 12, di_mouse_buttons, n > 12 ? (n - 12 < 8 ? n - 12 : 8) : 0);

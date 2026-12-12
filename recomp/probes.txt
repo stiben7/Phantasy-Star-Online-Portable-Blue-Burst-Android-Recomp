@@ -4,3 +4,6 @@
 72ebfc text field
 72f37c text field
 72f4a8 text field
+# Camera auto-follow (state machine of the camera's controller, ECX = camera + 0x1e0): the port's
+# setting can switch it off (runtime/dinput.c camera_follow_probe).
+4d7a1c camera follow

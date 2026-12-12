@@ -257,6 +257,20 @@ const ImportDef dinput_imports[] = {
 // turns it. The active camera object is *0xa48a54 (class vtable 0xafc590): +0x210 is the yaw it eases
 // toward and +0x194 its current yaw (integer angle, 0x10000 = full turn); both are turned each frame.
 // PSO_CAM_INVERT=1 reverses the direction; CAM_SPIN=<-1..1> fakes the stick for testing.
+// Camera auto-follow. The camera's controller (FUN_004d7a1c, ECX = camera + 0x1e0) turns the target
+// yaw (+0x30) toward the angle behind the player (+0x10c, updated every tick) while walking (state
+// +0xf8 = 1, unless a recentre is requested: flags +0xfc bit 0), and after ~8 s standing still
+// (state 2). With the right stick turning the camera that fights the player, so it is off by
+// default: the desired angle is set to the current one, and the idle state is skipped. The recentre
+// button is untouched. PSO_CAM_FOLLOW=1 turns auto-follow back on.
+int cam_follow = -1;
+void camera_follow_probe(Cpu *c) {
+    if (cam_follow < 0) { const char *e = getenv("PSO_CAM_FOLLOW"); cam_follow = e && atoi(e); }
+    if (cam_follow) return;
+    uint32_t o = R32(ECX), state = LD32(o + 0xf8);
+    if (state == 2) { ST32(o + 0xf8, 0); ST32(o + 0xf4, 0); }
+    else if (state == 1 && !(LD32(o + 0xfc) & 1)) ST32(o + 0x10c, LD32(o + 0x30));
+}
 float cam_pitch;   // extra up/down orbit (radians) applied to the main view at draw time (d3d8_gl.c)
 void camera_frame(void) {
     static int init, invert, invert_y; static float spin, pitch_test;

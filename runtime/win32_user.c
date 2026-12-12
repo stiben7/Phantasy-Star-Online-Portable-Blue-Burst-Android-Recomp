@@ -190,8 +190,10 @@ static int field_seen, text_active;
 // possible; it does not open the keyboard by itself. Fields are told apart by their object (ECX).
 static uint32_t chat_obj[8];
 static int is_chat(uint32_t o) { for (int i = 0; i < 8; i++) if (chat_obj[i] == o) return 1; return 0; }
+void camera_follow_probe(Cpu *c);
 void probe_hit(Cpu *c, uint32_t fn) {
     uint32_t obj = R32(ECX);
+    if (fn == 0x4D7A1C) { camera_follow_probe(c); return; }
     if (fn == 0x72EBFC) {   // a field is created
         uint32_t caller = LD32(R32(ESP));
         for (int i = 0; i < 8; i++) if (chat_obj[i] == obj) chat_obj[i] = 0;

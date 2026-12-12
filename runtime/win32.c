@@ -54,6 +54,17 @@ static void reg_load(void) {
         nreg++;
     }
     if (f) fclose(f);
+    // "Remember login": the Ephinea launcher sets ACCOUNT_CHECK=1, which makes the game keep ACCOUNT
+    // and an encrypted PASSWORD instead of blanking them after each login. Default it on
+    // (PSO_REMEMBER_LOGIN=0 leaves it unset).
+    const char *rl = getenv("PSO_REMEMBER_LOGIN");
+    int have = 0;
+    for (int i = 0; i < nreg; i++) if (!strcasecmp(reg[i].name, "ACCOUNT_CHECK")) have = 1;
+    if (!have && (!rl || atoi(rl)) && nreg < 256) {
+        RegValue *v = &reg[nreg++];
+        snprintf(v->name, sizeof v->name, "ACCOUNT_CHECK"); v->type = 4; v->len = 4;   // REG_DWORD 1
+        v->data[0] = 1; v->data[1] = v->data[2] = v->data[3] = 0;
+    }
 }
 static void reg_save(void) {
     char p[1200]; reg_path(p, sizeof p);

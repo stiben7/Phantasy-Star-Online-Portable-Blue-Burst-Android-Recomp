@@ -31,6 +31,11 @@ The game connects to `localhost`. Two ways to reach newserv on the PC:
 
 ## Typing
 
+Login is remembered, as with the Ephinea launcher's option: the port defaults the registry value
+ACCOUNT_CHECK to 1, so after a successful login the game keeps the user ID and its encrypted
+password (in `files/game/registry.txt`) and logs in with them next time. `PSO_REMEMBER_LOGIN=0`
+turns this off.
+
 The soft keyboard opens by itself while a game text field is being edited (select the field and press A)
 and closes when the field is confirmed (keyboard's done key / Enter) or left. The lobby chat bar does
 not open it (it is always live): open the keyboard for chat with L3 or a two-finger tap. The picture moves above the

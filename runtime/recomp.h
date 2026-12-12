@@ -131,3 +131,5 @@ void guest_unsupported(uint32_t fn, const char *why);
 #define CALL_GUEST(t) guest_call(c, (t))
 #define JUMP_GUEST(t) guest_call(c, (t))
 #define UNSUPPORTED(fn, why) guest_unsupported((fn), (why))
+
+void guest_hook(Cpu *c, uint32_t entry);   // called on entry to functions listed in recomp/hooks.txt

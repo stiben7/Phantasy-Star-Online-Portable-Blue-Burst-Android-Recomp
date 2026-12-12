@@ -8,5 +8,5 @@ CC="$NDK/clang.exe --target=aarch64-linux-android30"
 OBJ=build/obj/$(basename "$GEN"); mkdir -p "$OBJ"
 CFLAGS="$OPT -Iruntime -I$GEN -w -fwrapv -fno-strict-aliasing"
 ls "$GEN"/*.c | xargs -P ${JOBS:-16} -I{} sh -c 'o='"$OBJ"'/$(basename {} .c).o; [ "$o" -nt {} ] || '"$CC $CFLAGS"' -c {} -o $o'
-$CC $CFLAGS -o "$OUT" "$OBJ"/*.o runtime/runtime.c runtime/uops.c runtime/seh.c runtime/win32.c runtime/crash.c -rdynamic "$MAIN" -lm
+$CC $CFLAGS -o "$OUT" "$OBJ"/*.o runtime/runtime.c runtime/uops.c runtime/seh.c runtime/win32.c runtime/win32_mem.c runtime/win32_file.c runtime/win32_kernel.c runtime/win32_misc.c runtime/win32_user.c runtime/crash.c -rdynamic "$MAIN" -lm
 echo built "$OUT"

@@ -36,7 +36,7 @@ static uint32_t teb(Cpu *c) { return R32(FS_BASE); }
 
 // Call a guest function with cdecl/stdcall arguments, below the current stack pointer.
 // Restores ESP afterwards (so both conventions work) and returns EAX.
-static uint32_t call_guest_fn(Cpu *c, uint32_t fn, uint32_t sp, int n, const uint32_t *args) {
+uint32_t call_guest_fn(Cpu *c, uint32_t fn, uint32_t sp, int n, const uint32_t *args) {
     uint32_t saved_esp = R32(ESP), saved_ebp = R32(EBP), saved_ebx = R32(EBX), saved_esi = R32(ESI), saved_edi = R32(EDI);
     sp &= ~3u;
     for (int i = n - 1; i >= 0; i--) { sp -= 4; ST32(sp, args[i]); }

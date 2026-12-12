@@ -1,0 +1,2 @@
+# guest functions that call guest_hook() on entry
+8c5c80 Ephinea GetProcAddress-by-walking-exports

@@ -87,10 +87,23 @@ public class ExportPcode extends GhidraScript {
                 u[2] = body;
             }
         }
-        if (entries.isEmpty())
-            for (Address x : extraFuncs)
-                if (!have.contains(x.getOffset()))
-                    units.add(new Object[]{x, String.format("SEH_%08x", x.getOffset()), flowSet(listing, x, new AddressSet())});
+        if (entries.isEmpty()) {
+            // Extra functions, plus (transitively) any direct-call target that is not a function yet.
+            Deque<Address> work = new ArrayDeque<>(extraFuncs);
+            for (Object[] u : units) collectCalls(listing, (AddressSetView) u[2], fm, work);
+            int added = 0;
+            while (!work.isEmpty()) {
+                Address x = work.pop();
+                if (have.contains(x.getOffset()) || fm.getFunctionAt(x) != null && !extraFuncs.contains(x)) continue;
+                have.add(x.getOffset());
+                AddressSet body = flowSet(listing, x, new AddressSet());
+                if (body.isEmpty()) continue;
+                units.add(new Object[]{x, String.format("EXTRA_%08x", x.getOffset()), body});
+                collectCalls(listing, body, fm, work);
+                added++;
+            }
+            println("extra functions: " + added);
+        }
         int n = 0;
         for (Object[] u : units) {
             Address entry = (Address) u[0]; AddressSetView bodySet = (AddressSetView) u[2];
@@ -120,6 +133,18 @@ public class ExportPcode extends GhidraScript {
         }
         w.close();
         println("done: " + n + " functions");
+    }
+
+    void collectCalls(Listing listing, AddressSetView body, FunctionManager fm, Deque<Address> work) {
+        InstructionIterator it = listing.getInstructions(body, true);
+        while (it.hasNext()) {
+            Instruction ins = it.next();
+            if (!ins.getFlowType().isCall()) continue;
+            for (Address t : ins.getFlows())
+                if (fm.getFunctionAt(t) == null && t.getAddressSpace().isMemorySpace()
+                        && currentProgram.getMemory().getBlock(t) != null && currentProgram.getMemory().getBlock(t).isExecute())
+                    work.add(t);
+        }
     }
 
     // Code reachable from start by jumps and fall-through (not calls), stopping at stop.

@@ -249,6 +249,7 @@ class Gen:
         if hs:
             cases = ' '.join(f'case {h:#x}u: goto L_{h:x};' for h in hs)
             pro = f'  SEH_FRAME({f.entry:#x}u) {{ switch (rf_.target) {{ {cases} default: guest_bad_resume(c, rf_.target); }} }}\n'
+        if f.entry in HOOKS: pro += f'  guest_hook(c, {f.entry:#x}u);\n'
         return (f'void f_{f.entry:x}(Cpu *c) {{ /* {f.name} */\n  {decl}\n{pro}' + '\n'.join(body) + '\n}\n')
 
     def emit(self, outdir, per_file=400):
@@ -265,7 +266,8 @@ class Gen:
                 for f in funcs[p:p + per_file]:
                     try:
                         w.write(self.func(f)); ok.append(f)
-                    except Unsupported as e:
+                    except (Unsupported, KeyError) as e:
+                        e = Unsupported(f'size {e}') if isinstance(e, KeyError) else e
                         bad[str(e)] += 1
                         w.write(f'void f_{f.entry:x}(Cpu *c) {{ UNSUPPORTED({f.entry:#x}u, "{e}"); }}\n')
         with open(os.path.join(outdir, 'funcs.h'), 'w', newline='\n') as w:
@@ -283,6 +285,11 @@ class Gen:
                 w.write(f'  {{ {h:#x}u, {o:#x}u }},\n')
             w.write('  { 0, 0 }\n};\n')
         return ok, bad
+
+# Functions that call guest_hook(c, entry) on entry (debug tracing), from recomp/hooks.txt.
+import os as _os
+_hp = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 'hooks.txt')
+HOOKS = {int(l.split()[0], 16) for l in open(_hp) if l.strip() and not l.startswith('#')} if _os.path.exists(_hp) else set()
 
 if __name__ == '__main__':
     regs, userops, funcs = parse(sys.argv[1])

@@ -1,0 +1,16 @@
+# Game files, Ghidra databases and generated code never go in the repo
+analysis/ghidra/
+analysis/out/
+analysis/run_nodll/
+analysis/*.log
+newserv/
+newserv-release/
+build/
+gen/
+*.exe
+*.dll
+*.bin
+*.prs
+*.gsl
+*.pcode
+*.pcode.gz

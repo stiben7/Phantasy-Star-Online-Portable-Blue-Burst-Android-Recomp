@@ -147,6 +147,17 @@ public class ExportPcode extends GhidraScript {
         }
     }
 
+    // Is any decoding overlapping [x, x+16) part of a function Ghidra itself defined?
+    boolean inKnownFunction(Listing listing, Address x) {
+        FunctionManager fm = currentProgram.getFunctionManager();
+        CodeUnit cu = listing.getCodeUnitContaining(x);
+        if (cu instanceof Instruction && fm.getFunctionContaining(cu.getMinAddress()) != null) return true;
+        for (int k = 0; k < 16; k++) {
+            Instruction o = listing.getInstructionAt(x.add(k));
+            if (o != null && fm.getFunctionContaining(o.getMinAddress()) != null) return true;
+        }
+        return false;
+    }
     // Code reachable from start by jumps and fall-through (not calls), stopping at stop.
     AddressSet flowSet(Listing listing, Address start, AddressSetView stop) {
         AddressSet s = new AddressSet();
@@ -158,6 +169,20 @@ public class ExportPcode extends GhidraScript {
             if (ins == null) {
                 new DisassembleCommand(x, null, true).applyTo(currentProgram);
                 ins = listing.getInstructionAt(x);
+                if (ins == null && !x.equals(start) && !inKnownFunction(listing, x)) {
+                    // Reached by real flow (fall-through or a branch) but overlapped by a stale
+                    // decoding that starts mid-instruction (e.g. a false code pointer): real flow wins.
+                    // The project is opened read-only, so this only affects this export.
+                    CodeUnit cu = listing.getCodeUnitContaining(x);
+                    if (cu != null && cu.getMinAddress().compareTo(x) < 0) listing.clearCodeUnits(cu.getMinAddress(), cu.getMaxAddress(), false);
+                    for (int k = 0; k < 16; k++) {
+                        Instruction o = listing.getInstructionAt(x.add(k));
+                        if (o != null) listing.clearCodeUnits(o.getMinAddress(), o.getMaxAddress(), false);
+                    }
+                    new DisassembleCommand(x, null, true).applyTo(currentProgram);
+                    ins = listing.getInstructionAt(x);
+                    if (ins != null) println("re-decoded " + x + " over a conflicting decoding");
+                }
                 if (ins == null) { printerr("cannot disassemble " + x); continue; }
             }
             s.add(ins.getMinAddress(), ins.getMaxAddress());

@@ -26,6 +26,9 @@ static EGLContext ctx = EGL_NO_CONTEXT;
 static EGLConfig cfg;
 static int surf_w, surf_h;
 static unsigned stream_vbo, stream_ibo, vao;
+#define STREAM_PARTS 3
+#define STREAM_VB_PART (24u << 20)
+#define STREAM_IB_PART (4u << 20)
 static int dump_every;
 static const char *dump_dir = "frames";
 void *android_window;   // ANativeWindow*, set by the platform layer; NULL = offscreen pbuffer
@@ -867,14 +870,75 @@ static void x_draw_indexed(Device *d, uint32_t prim, uint32_t min_index, uint32_
     glDrawElements(mode, n, i32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, (const void *)(uintptr_t)(start_index * (i32 ? 4u : 2u)));
     (void)min_index; (void)num_vertices;
 }
+// Vertices and indices that come from game memory (DrawPrimitiveUP and friends). Re-specifying a
+// buffer per draw (glBufferData) cost most of a frame in busy areas, and mapping per draw is worse
+// still (a cache flush in the kernel each time). So with GL_EXT_buffer_storage one buffer of each kind
+// stays mapped for good, split in STREAM_PARTS parts: each presented frame writes into its own part,
+// and a fence keeps a part from being rewritten before the GPU has read it. Without the extension,
+// or when a frame outgrows its part, draws fall back to glBufferData on a buffer of their own.
+static int stream_persist = -1;
+static unsigned svb, sib;              // the persistent buffers
+static uint8_t *svb_map, *sib_map;
+static GLsync stream_fence[STREAM_PARTS];
+static int stream_part;
+static size_t stream_vb_pos, stream_ib_pos;
+static void stream_init(void) {
+    stream_persist = 0;
+    if (getenv("PSO_STREAM_PERSIST") && !atoi(getenv("PSO_STREAM_PERSIST"))) return;
+    const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+    void (*storage)(GLenum, GLsizeiptr, const void *, GLbitfield) =
+        (void (*)(GLenum, GLsizeiptr, const void *, GLbitfield))eglGetProcAddress("glBufferStorageEXT");
+    if (!ext || !strstr(ext, "GL_EXT_buffer_storage") || !storage) { fprintf(stderr, "[gl] no buffer storage: per-draw uploads\n"); return; }
+    const GLbitfield f = GL_MAP_WRITE_BIT | 0x0040 /* PERSISTENT */ | 0x0080 /* COHERENT */;
+    glGenBuffers(1, &svb); glGenBuffers(1, &sib);
+    glBindBuffer(GL_ARRAY_BUFFER, svb);
+    storage(GL_ARRAY_BUFFER, (GLsizeiptr)STREAM_VB_PART * STREAM_PARTS, NULL, f);
+    svb_map = glMapBufferRange(GL_ARRAY_BUFFER, 0, (GLsizeiptr)STREAM_VB_PART * STREAM_PARTS, f);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, sib);
+    storage(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)STREAM_IB_PART * STREAM_PARTS, NULL, f);
+    sib_map = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, 0, (GLsizeiptr)STREAM_IB_PART * STREAM_PARTS, f);
+    stream_persist = svb_map && sib_map;
+    fprintf(stderr, "[gl] streamed vertices: %s\n", stream_persist ? "persistent buffer" : "per-draw uploads (map failed)");
+}
+// Binds the buffer the data went into and returns its offset there.
+static size_t stream_put(GLenum target, const void *src, size_t size) {
+    int vb = target == GL_ARRAY_BUFFER;
+    if (stream_persist < 0) stream_init();
+    if (stream_persist) {
+        size_t part = vb ? STREAM_VB_PART : STREAM_IB_PART, *pos = vb ? &stream_vb_pos : &stream_ib_pos;
+        size_t at = (*pos + 15) & ~(size_t)15;
+        if (at + size <= part) {
+            *pos = at + size;
+            at += (size_t)stream_part * part;
+            memcpy((vb ? svb_map : sib_map) + at, src, size);
+            glBindBuffer(target, vb ? svb : sib);
+            return at;
+        }
+    }
+    glBindBuffer(target, vb ? stream_vbo : stream_ibo);
+    glBufferData(target, (GLsizeiptr)size, src, GL_STREAM_DRAW);
+    return 0;
+}
+// After a frame is presented: fence its part and move to the next one, waiting for the GPU if needed.
+static void stream_frame_end(void) {
+    if (stream_persist <= 0) return;
+    if (stream_fence[stream_part]) glDeleteSync(stream_fence[stream_part]);
+    stream_fence[stream_part] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    stream_part = (stream_part + 1) % STREAM_PARTS;
+    if (stream_fence[stream_part]) {
+        glClientWaitSync(stream_fence[stream_part], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+        glDeleteSync(stream_fence[stream_part]); stream_fence[stream_part] = 0;
+    }
+    stream_vb_pos = stream_ib_pos = 0;
+}
+
 static void x_draw_up(Device *d, uint32_t prim, uint32_t count, const uint8_t *data, uint32_t stride) {
     if (!count) return;
     rhw_span(d, data, stride, 0, prim_verts(prim, count));
     if (!bind_state(d, d->vshader)) return;
     GLsizei n; GLenum mode = gl_prim(prim, count, &n);
-    glBindBuffer(GL_ARRAY_BUFFER, stream_vbo);
-    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)n * stride, data, GL_STREAM_DRAW);
-    setup_attribs(d->vshader, stride, 0);
+    size_t at = stream_put(GL_ARRAY_BUFFER, data, (size_t)n * stride);
+    setup_attribs(d->vshader, stride, at);
     glDrawArrays(mode, 0, n);
 }
 static void x_draw_indexed_up(Device *d, uint32_t prim, uint32_t min_index, uint32_t num_vertices, uint32_t count,
@@ -884,12 +948,10 @@ static void x_draw_indexed_up(Device *d, uint32_t prim, uint32_t min_index, uint
     if (!bind_state(d, d->vshader)) return;
     GLsizei n; GLenum mode = gl_prim(prim, count, &n);
     int i32 = ifmt == FMT_INDEX32;
-    glBindBuffer(GL_ARRAY_BUFFER, stream_vbo);
-    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(min_index + num_vertices) * stride, vdata, GL_STREAM_DRAW);
-    setup_attribs(d->vshader, stride, 0);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, stream_ibo);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, n * (i32 ? 4 : 2), idata, GL_STREAM_DRAW);
-    glDrawElements(mode, n, i32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, 0);
+    size_t vat = stream_put(GL_ARRAY_BUFFER, vdata, (size_t)(min_index + num_vertices) * stride);
+    setup_attribs(d->vshader, stride, vat);
+    size_t iat = stream_put(GL_ELEMENT_ARRAY_BUFFER, idata, (size_t)n * (i32 ? 4 : 2));
+    glDrawElements(mode, n, i32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, (const void *)(uintptr_t)iat);
 }
 
 // rects: host copy of `count` D3DRECTs (or NULL)
@@ -1034,6 +1096,7 @@ static void x_present(Device *d) {
             fprintf(stderr, "[gl] present blit %dx%d -> (%d,%d %dx%d) of %dx%d\n", bw, bh, x, y, w, h, surf_w, surf_h);
         }
         eglSwapBuffers(dpy, win_surface);
+        stream_frame_end();
     }
     static struct timespec t0;
     static unsigned last_frame;

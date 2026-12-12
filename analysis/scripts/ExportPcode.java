@@ -9,6 +9,9 @@
 //   I <addr> <len>                                instruction
 //   P <opcode> <out|-> <in> <in> ...              p-code op of the last instruction
 //   T <addr> <target> <target> ...                computed-flow targets (switch tables, call refs)
+// Args may include @extras.txt with lines "N <addr>" (export the code reachable from addr as a
+// function of its own, e.g. SEH filters) and "A <owner> <addr>" (add the code reachable from addr
+// to function owner's body, e.g. __except blocks Ghidra left out).
 // Varnodes are space:offset:size with space one of r (register), u (unique), m (ram), c (const).
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.listing.*;
@@ -16,6 +19,7 @@ import ghidra.program.model.address.*;
 import ghidra.program.model.pcode.*;
 import ghidra.program.model.lang.*;
 import ghidra.program.model.symbol.*;
+import ghidra.app.cmd.disassemble.DisassembleCommand;
 import java.io.*;
 import java.util.*;
 import java.util.zip.GZIPOutputStream;
@@ -47,23 +51,53 @@ public class ExportPcode extends GhidraScript {
 
         FunctionManager fm = currentProgram.getFunctionManager();
         Listing listing = currentProgram.getListing();
-        List<Function> funcs = new ArrayList<>();
-        if (a.length > 1) {
-            for (int i = 1; i < a.length; i++) {
-                Function f = fm.getFunctionAt(toAddr(a[i]));
-                if (f == null) f = fm.getFunctionContaining(toAddr(a[i]));
-                if (f != null) funcs.add(f); else printerr("no function at " + a[i]);
+        List<String> entries = new ArrayList<>();
+        Map<Long, List<Address>> attach = new HashMap<>();
+        List<Address> extraFuncs = new ArrayList<>();
+        for (int i = 1; i < a.length; i++) {
+            if (a[i].startsWith("@")) {
+                for (String line : java.nio.file.Files.readAllLines(java.nio.file.Paths.get(a[i].substring(1)))) {
+                    String[] p = line.trim().split("\\s+");
+                    if (p[0].equals("N")) extraFuncs.add(toAddr(p[1]));
+                    else if (p[0].equals("A")) attach.computeIfAbsent(Long.parseLong(p[1], 16), k -> new ArrayList<>()).add(toAddr(p[2]));
+                }
+            } else entries.add(a[i]);
+        }
+        // units: entry, name, body
+        List<Object[]> units = new ArrayList<>();
+        Set<Long> have = new HashSet<>();
+        if (!entries.isEmpty()) {
+            for (String e : entries) {
+                Function f = fm.getFunctionAt(toAddr(e));
+                if (f == null) f = fm.getFunctionContaining(toAddr(e));
+                if (f != null) units.add(new Object[]{f.getEntryPoint(), f.getName(), f.getBody()}); else printerr("no function at " + e);
             }
         } else {
-            for (Function f : fm.getFunctions(true)) funcs.add(f);
+            for (Function f : fm.getFunctions(true)) {
+                if (f.isExternal()) continue;   // import thunks (jmp [IAT]) are kept
+                units.add(new Object[]{f.getEntryPoint(), f.getName(), f.getBody()});
+            }
         }
+        for (Object[] u : units) {
+            Address e = (Address) u[0]; have.add(e.getOffset());
+            List<Address> extra = attach.get(e.getOffset());
+            if (extra != null) {
+                AddressSet body = new AddressSet((AddressSetView) u[2]);
+                for (Address x : extra) body.add(flowSet(listing, x, body));
+                u[2] = body;
+            }
+        }
+        if (entries.isEmpty())
+            for (Address x : extraFuncs)
+                if (!have.contains(x.getOffset()))
+                    units.add(new Object[]{x, String.format("SEH_%08x", x.getOffset()), flowSet(listing, x, new AddressSet())});
         int n = 0;
-        for (Function f : funcs) {
-            if (f.isExternal() || f.isThunk() && f.getThunkedFunction(true).isExternal()) continue;
-            w.printf("F %x %s%n", f.getEntryPoint().getOffset(), f.getName());
-            for (AddressRange r : f.getBody())
+        for (Object[] u : units) {
+            Address entry = (Address) u[0]; AddressSetView bodySet = (AddressSetView) u[2];
+            w.printf("F %x %s%n", entry.getOffset(), (String) u[1]);
+            for (AddressRange r : bodySet)
                 w.printf("B %x %x%n", r.getMinAddress().getOffset(), r.getMaxAddress().getOffset() + 1);
-            InstructionIterator it = listing.getInstructions(f.getBody(), true);
+            InstructionIterator it = listing.getInstructions(bodySet, true);
             while (it.hasNext()) {
                 Instruction ins = it.next();
                 w.printf("I %x %d%n", ins.getAddress().getOffset(), ins.getLength());
@@ -86,5 +120,26 @@ public class ExportPcode extends GhidraScript {
         }
         w.close();
         println("done: " + n + " functions");
+    }
+
+    // Code reachable from start by jumps and fall-through (not calls), stopping at stop.
+    AddressSet flowSet(Listing listing, Address start, AddressSetView stop) {
+        AddressSet s = new AddressSet();
+        Deque<Address> q = new ArrayDeque<>(); q.add(start);
+        while (!q.isEmpty()) {
+            Address x = q.pop();
+            if (s.contains(x) || stop.contains(x)) continue;
+            Instruction ins = listing.getInstructionAt(x);
+            if (ins == null) {
+                new DisassembleCommand(x, null, true).applyTo(currentProgram);
+                ins = listing.getInstructionAt(x);
+                if (ins == null) { printerr("cannot disassemble " + x); continue; }
+            }
+            s.add(ins.getMinAddress(), ins.getMaxAddress());
+            FlowType ft = ins.getFlowType();
+            if (ins.getFallThrough() != null) q.add(ins.getFallThrough());
+            if (ft.isJump()) for (Address t : ins.getFlows()) q.add(t);
+        }
+        return s;
     }
 }

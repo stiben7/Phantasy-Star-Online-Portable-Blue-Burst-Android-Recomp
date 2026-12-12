@@ -2,11 +2,33 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include <setjmp.h>
 
 // Register file, indexed by Ghidra's x86 register-space offsets (EAX=0x0, ESP=0x10, CF=0x200, ...).
+// A C frame of a guest function that contains __except blocks. Guest code reaches those blocks
+// through _except_handler3's `call eax`; the runtime then longjmps back into this frame.
+typedef struct ResumeFrame {
+    struct ResumeFrame *prev;
+    uint32_t fn, target;
+    jmp_buf jb;
+} ResumeFrame;
+
 typedef struct Cpu {
     _Alignas(16) uint8_t r[0x2240];
+    ResumeFrame *frames;    // innermost active resume frame
 } Cpu;
+
+typedef struct ResumePoint { uint32_t addr, owner; } ResumePoint;
+extern const ResumePoint resume_table[];
+void guest_bad_resume(Cpu *c, uint32_t target);
+#define SEH_FRAME(entry) \
+    ResumeFrame rf_; rf_.prev = c->frames; rf_.fn = (entry); c->frames = &rf_; \
+    if (_setjmp(rf_.jb))
+#define SEH_RET { c->frames = rf_.prev; return; }
+
+// Register offsets (Ghidra x86 register space)
+enum { EAX = 0x0, ECX = 0x4, EDX = 0x8, EBX = 0xC, ESP = 0x10, EBP = 0x14, ESI = 0x18, EDI = 0x1C,
+       FS_BASE = 0x110, EFLAGS_DF = 0x20A, EIP = 0x284 };
 
 typedef void (*GuestFnPtr)(Cpu *c);
 typedef struct GuestFn { uint32_t addr; GuestFnPtr fn; } GuestFn;

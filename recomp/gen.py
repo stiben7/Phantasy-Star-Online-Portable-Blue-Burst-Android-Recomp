@@ -68,9 +68,20 @@ class Unsupported(Exception):
     pass
 
 class Gen:
-    def __init__(self, regs, userops, funcs):
+    def __init__(self, regs, userops, funcs, seh=None):
         self.regs, self.userops, self.funcs = regs, userops, funcs
         self.by_entry = {f.entry: f for f in funcs}
+        # __except blocks: handler address -> owning function (from analysis/tools/seh_scan.py)
+        self.resume = {}
+        for line in open(seh) if seh else []:
+            p = line.split()
+            if p and p[0] == 'E' and p[1] != '0':
+                h, owner = int(p[2], 16), int(p[3], 16)
+                f = self.by_entry.get(owner)
+                if f and f.contains(h): self.resume[h] = owner
+                else: print(f'warning: __except block {h:x} not inside {owner:x}')
+        self.resume_by_owner = collections.defaultdict(list)
+        for h, o in self.resume.items(): self.resume_by_owner[o].append(h)
 
     # ---- varnode access -------------------------------------------------
     def rd(self, v):
@@ -178,14 +189,14 @@ class Gen:
             return jump if opc == 'BRANCH' else f'if ({R(a[1])}) {{ {jump} }}'
         if opc == 'BRANCHIND':
             cases = ' '.join(f'case {x:#x}u: goto L_{x:x};' for x in ins.targets if self.f.contains(x))
-            return f'{{ uint32_t t = {R(a[0])}; switch (t) {{ {cases} default: JUMP_GUEST(t); return; }} }}'
+            return f'{{ uint32_t t = {R(a[0])}; switch (t) {{ {cases} default: JUMP_GUEST(t); {self.ret} }} }}'
         if opc == 'CALL':
             t = a[0].off
             return f'f_{t:x}(c);' if t in self.by_entry else f'CALL_GUEST({t:#x}u);'
         if opc == 'CALLIND':
             return f'CALL_GUEST({R(a[0])});'
         if opc == 'RETURN':
-            return 'return;'
+            return self.ret
         if opc == 'CALLOTHER':
             name = self.userops.get(a[0].off, f'op{a[0].off}')
             if name.startswith('cpuid'): name = 'cpuid'          # leaf is in EAX; one helper does all
@@ -200,12 +211,14 @@ class Gen:
         if self.f.contains(t):
             return f'goto L_{t:x};'
         if t in self.by_entry:
-            return f'f_{t:x}(c); return;'          # tail call into another function
-        return f'JUMP_GUEST({t:#x}u); return;'
+            return f'f_{t:x}(c); {self.ret}'          # tail call into another function
+        return f'JUMP_GUEST({t:#x}u); {self.ret}'
 
     # ---- one function -------------------------------------------------------
     def func(self, f):
         self.f, self.uniques, self.plabels = f, {}, set()
+        hs = sorted(self.resume_by_owner.get(f.entry, []))
+        self.ret = 'SEH_RET' if hs else 'return;'
         # Temps accessed at more than one offset inside the same range share a byte buffer.
         spans = sorted({(v.off, v.size) for ins in f.insns for _, o, a in ins.ops
                         for v in ([o] if o else []) + a if v.space == 'u'})
@@ -232,7 +245,11 @@ class Gen:
                     body.append('  ' + self.jump_to(nxt))
         decl = ' '.join(f'{UT[n]} u_{o:x} = 0;' for o, n in sorted(self.uniques.items()))
         decl += ' '.join(f' uint8_t ub_{o:x}[{n}] = {{0}};' for o, n in sorted(bufs.items()))
-        return (f'void f_{f.entry:x}(Cpu *c) {{ /* {f.name} */\n  {decl}\n' + '\n'.join(body) + '\n}\n')
+        pro = ''
+        if hs:
+            cases = ' '.join(f'case {h:#x}u: goto L_{h:x};' for h in hs)
+            pro = f'  SEH_FRAME({f.entry:#x}u) {{ switch (rf_.target) {{ {cases} default: guest_bad_resume(c, rf_.target); }} }}\n'
+        return (f'void f_{f.entry:x}(Cpu *c) {{ /* {f.name} */\n  {decl}\n{pro}' + '\n'.join(body) + '\n}\n')
 
     def emit(self, outdir, per_file=400):
         """Write outdir/funcs.h, outdir/part_NNN.c (per_file functions each) and outdir/table.c."""
@@ -261,11 +278,14 @@ class Gen:
             w.write('#include "funcs.h"\n\nconst GuestFn recomp_table[] = {\n')
             for f in funcs:
                 w.write(f'  {{ {f.entry:#x}u, f_{f.entry:x} }},\n')
+            w.write('  { 0, 0 }\n};\n\nconst ResumePoint resume_table[] = {\n')
+            for h, o in sorted(self.resume.items()):
+                w.write(f'  {{ {h:#x}u, {o:#x}u }},\n')
             w.write('  { 0, 0 }\n};\n')
         return ok, bad
 
 if __name__ == '__main__':
     regs, userops, funcs = parse(sys.argv[1])
-    ok, bad = Gen(regs, userops, funcs).emit(sys.argv[2])
+    ok, bad = Gen(regs, userops, funcs, sys.argv[3] if len(sys.argv) > 3 else None).emit(sys.argv[2])
     print(f'{len(ok)}/{len(funcs)} functions translated')
     for k, n in bad.most_common(20): print(f'  unsupported: {k} x{n}')

@@ -5,13 +5,14 @@
 #include <sys/mman.h>
 
 uint8_t *G;
+int guest_map(uint32_t addr, uint32_t size);
 
 int guest_mem_init(void) {
     // Reserve the whole 32-bit guest address space; regions are committed with guest_map().
     void *p = mmap(NULL, 1ull << 32, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) { perror("reserve guest space"); return -1; }
     G = p;
-    return 0;
+    return guest_map(0x00010000, 0x1000);   // runtime scratch page (cpuid results)
 }
 
 int guest_map(uint32_t addr, uint32_t size) {

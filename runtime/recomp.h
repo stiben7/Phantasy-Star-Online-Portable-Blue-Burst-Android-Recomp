@@ -57,6 +57,52 @@ DEF_OVF(8) DEF_OVF(16) DEF_OVF(32) DEF_OVF(64)
 
 static inline uint64_t LZCNT(uint64_t x, int w) { return x ? __builtin_clzll(x) - (64 - w) : w; }
 
+typedef unsigned __int128 u128;
+typedef __int128 s128;
+static inline u128 rd128(const uint8_t *p) { u128 v; memcpy(&v, p, 16); return v; }
+static inline void wr128(uint8_t *p, u128 v) { memcpy(p, &v, 16); }
+#define R128(o) rd128(c->r + (o))
+#define W128(o, v) wr128(c->r + (o), (u128)(v))
+#define LD128(a) rd128(GA(a))
+#define ST128(a, v) wr128(GA(a), (u128)(v))
+
+// byte-buffer accessors for overlapping temporaries
+#define rd8_b(p) (*(p))
+#define rd16_b(p) rd16(p)
+#define rd32_b(p) rd32(p)
+#define rd64_b(p) rd64(p)
+#define rd128_b(p) rd128(p)
+#define wr8_b(p, v) (*(p) = (uint8_t)(v))
+#define wr16_b(p, v) wr16((p), (uint16_t)(v))
+#define wr32_b(p, v) wr32((p), (uint32_t)(v))
+#define wr64_b(p, v) wr64((p), (uint64_t)(v))
+#define wr128_b(p, v) wr128((p), (u128)(v))
+
+// Float <-> bit pattern. x87 registers hold doubles (the 80-bit format only exists in memory).
+static inline float f32(uint64_t b) { uint32_t x = (uint32_t)b; float f; memcpy(&f, &x, 4); return f; }
+static inline double f64(uint64_t b) { double d; memcpy(&d, &b, 8); return d; }
+static inline uint32_t b32(float f) { uint32_t x; memcpy(&x, &f, 4); return x; }
+static inline uint64_t b64(double d) { uint64_t x; memcpy(&x, &d, 8); return x; }
+uint64_t ld80(const uint8_t *p);            // 80-bit extended -> double bits
+void st80(uint8_t *p, uint64_t dbits);      // double bits -> 80-bit extended
+#define LD80(a) ld80(GA(a))
+#define ST80(a, v) st80(GA(a), (v))
+
+// x86 float->int conversions give the "integer indefinite" value when out of range.
+static inline int8_t ftoi8(double d) { return (d > -129.0 && d < 128.0) ? (int8_t)d : (int8_t)0x80; }
+static inline int16_t ftoi16(double d) { return (d > -32769.0 && d < 32768.0) ? (int16_t)d : (int16_t)0x8000; }
+static inline int32_t ftoi32(double d) { return (d > -2147483649.0 && d < 2147483648.0) ? (int32_t)d : (int32_t)0x80000000; }
+static inline int64_t ftoi64(double d) { return (d >= -9223372036854775808.0 && d < 9223372036854775808.0) ? (int64_t)d : (int64_t)0x8000000000000000ll; }
+#define FPU_CW 0x10a0
+static inline double fround_rc(struct Cpu *c, double d) {
+    switch ((R16(FPU_CW) >> 10) & 3) {
+    case 0: return __builtin_rint(d);   // host default mode is round-to-nearest-even
+    case 1: return __builtin_floor(d);
+    case 2: return __builtin_ceil(d);
+    default: return __builtin_trunc(d);
+    }
+}
+
 // Calls and jumps to guest addresses the generator could not bind statically.
 void guest_call(Cpu *c, uint32_t target);
 void guest_unsupported(uint32_t fn, const char *why);

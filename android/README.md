@@ -1,13 +1,8 @@
 # Android app
 
-Build: `./build_apk.sh` (after `recomp/gen.py` has produced `gen/all`) -> `build/psobb.apk`.
-
-Install and add game files (your own PSO BB install, with the patched exe from
-`analysis/tools/make_clean.py` renamed to `PsoBB.exe`):
-
-    adb install -r build/psobb.apk
-    adb shell mkdir -p /sdcard/Android/data/com.psobb.port/files
-    adb push <game folder> /sdcard/Android/data/com.psobb.port/files/game
+The reference for the app's controls, settings and switches. Building and installing are in the
+[top README](../README.md) (`./make_apk.sh <PsoBB.exe>`, then `adb install` and push your game folder,
+with `build/PsoBB_clean.exe` as its `PsoBB.exe`, to `/sdcard/Android/data/com.psobb.port/files/game`).
 
 Log: `adb logcat -s psobb` or `files/log.txt`.
 
@@ -28,11 +23,12 @@ and other 2D markers keep the game's untilted placement.
 
 ## Server
 
-The app runs its own newserv (when the APK was built with it, see the top README): on start it
+The app runs its own newserv (unless the APK was built with `--no-server`): on start it
 unpacks newserv's data into the app's private storage and starts the server in the background; it
 stops with the game. The game's `localhost` connections reach it, and a login waits while it is still
-starting. Saves (characters, bank, guild cards, accounts in `players`, `licenses`, `teams`) come with
-the first install and are never overwritten by an update. newserv's patch folder holds links to the
+starting. Its saves (characters, bank, guild cards, accounts in `players`, `licenses`, `teams`) stay
+in the app's private storage and are never overwritten by an update; a fresh server creates an account
+for whatever user name and password you first log in with. newserv's patch folder holds links to the
 game's own files in `files/game/data`, so it reads the same data and never replaces any of it. Its
 output is in `files/newserv.log`.
 
@@ -88,8 +84,10 @@ d-pad and A; Back or a tap outside closes it. Changes apply at once and are save
 - Camera: turn speed, tilt speed, invert left/right and up/down, the game's auto camera.
 - Frame rate: 30, 60 (default) or 120 (switches the display to 120 Hz).
 - Texture filtering: off or 2x-16x anisotropic.
-- Widescreen HUD (default on): the status panel (HP/TP, level, name) sits at the left screen edge
-  instead of the edge of the game's centred 4:3 area.
+- Widescreen HUD (default on): windows in the left or right part of the game's centred 4:3 area (the
+  status panel with HP/TP, level and name, the lobby's info box, side menus) move out to that screen
+  edge. Each frame, overlapping 2D draws are grouped into windows and a window moves as one, so menus
+  are never split or cut off; windows across the middle stay centred.
 - The floating button can be hidden; Select + Start still opens the panel.
 
 A setting never changed in the panel keeps its default or its environment variable from env.txt.

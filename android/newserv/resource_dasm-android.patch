@@ -1,0 +1,55 @@
+diff --git a/src/Emulators/MemoryContext.cc b/src/Emulators/MemoryContext.cc
+index 1b9b61e..4710400 100644
+--- a/src/Emulators/MemoryContext.cc
++++ b/src/Emulators/MemoryContext.cc
+@@ -727,8 +727,8 @@ MemoryContext MemoryContext::import_state(FILE* stream) {
+   for (size_t z = 0; z < MemoryContext::PAGE_COUNT; z++) {
+     if (pages_valid[z >> 3] & (0x80 >> (z & 7))) {
+       uint32_t page_addr = z << MemoryContext::PAGE_BITS;
+-      ret.make_pages_valid(page_addr, MemoryContext::PAGE_SIZE);
+-      phosg::freadx(stream, ret.at<void>(page_addr, MemoryContext::PAGE_SIZE, true), MemoryContext::PAGE_SIZE);
++      ret.make_pages_valid(page_addr, MemoryContext::MC_PAGE_SIZE);
++      phosg::freadx(stream, ret.at<void>(page_addr, MemoryContext::MC_PAGE_SIZE, true), MemoryContext::MC_PAGE_SIZE);
+     }
+   }
+ 
+@@ -762,7 +762,7 @@ void MemoryContext::export_state(FILE* stream) const {
+   for (size_t z = 0; z < MemoryContext::PAGE_COUNT; z++) {
+     if (this->page_is_valid(z)) {
+       uint32_t page_addr = z << MemoryContext::PAGE_BITS;
+-      phosg::fwritex(stream, this->at<void>(page_addr, MemoryContext::PAGE_SIZE), MemoryContext::PAGE_SIZE);
++      phosg::fwritex(stream, this->at<void>(page_addr, MemoryContext::MC_PAGE_SIZE), MemoryContext::MC_PAGE_SIZE);
+     }
+   }
+ 
+diff --git a/src/Emulators/MemoryContext.hh b/src/Emulators/MemoryContext.hh
+index 60b3ac0..9098e85 100644
+--- a/src/Emulators/MemoryContext.hh
++++ b/src/Emulators/MemoryContext.hh
+@@ -456,7 +456,7 @@ public:
+ private:
+   static constexpr bool VERIFY_OPERATIONS = false; // Enable for debugging
+   static constexpr size_t PAGE_BITS = 16; // 64KB pages, 65536 of them
+-  static constexpr size_t PAGE_SIZE = (1ULL << PAGE_BITS);
++  static constexpr size_t MC_PAGE_SIZE = (1ULL << PAGE_BITS);
+   static constexpr size_t PAGE_COUNT = (1ULL << (32 - PAGE_BITS));
+   static constexpr size_t TOTAL_SIZE = (1ULL << 32);
+ 
+@@ -477,7 +477,7 @@ private:
+   bool check_pages_valid(uint32_t addr, uint32_t size) const;
+ 
+   inline uint32_t page_base_for_addr(uint32_t addr) const {
+-    return (addr & ~(this->PAGE_SIZE - 1));
++    return (addr & ~(this->MC_PAGE_SIZE - 1));
+   }
+ 
+   inline uint32_t page_number_for_addr(uint32_t addr) const {
+@@ -489,7 +489,7 @@ private:
+   }
+ 
+   inline size_t page_size_for_size(size_t size) const {
+-    return ((size + (this->PAGE_SIZE - 1)) & ~(this->PAGE_SIZE - 1));
++    return ((size + (this->MC_PAGE_SIZE - 1)) & ~(this->MC_PAGE_SIZE - 1));
+   }
+ 
+   inline size_t page_count_for_size(size_t size) const {

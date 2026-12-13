@@ -1,0 +1,250 @@
+diff --git a/src/CommonFileFormats.hh b/src/CommonFileFormats.hh
+index b60604a..072badc 100644
+--- a/src/CommonFileFormats.hh
++++ b/src/CommonFileFormats.hh
+@@ -209,7 +209,7 @@ public:
+   template <typename T>
+   uint32_t put(const T& obj) {
+     uint32_t ret = this->w.size();
+-    this->w.put<T>(obj);
++    this->w.template put<T>(obj);
+     return ret;
+   }
+ 
+@@ -228,13 +228,13 @@ public:
+   uint32_t write_offset(uint32_t value) {
+     uint32_t ret = this->w.size();
+     this->relocations.emplace(ret);
+-    this->w.put<U32T<BE>>(value);
++    this->w.template put<U32T<BE>>(value);
+     return ret;
+   }
+ 
+   uint32_t write_ref(const ArrayRefT<BE>& ref) {
+     uint32_t ret = this->w.size();
+-    this->w.put<ArrayRefT<BE>>(ref);
++    this->w.template put<ArrayRefT<BE>>(ref);
+     this->relocations.emplace(ret + offsetof(ArrayRefT<BE>, offset));
+     return ret;
+   }
+@@ -262,12 +262,12 @@ public:
+       if (reloc_value > 0xFFFF) {
+         throw std::runtime_error("Relocation offset is too far away from previous");
+       }
+-      this->w.put<U16T<BE>>(reloc_value);
++      this->w.template put<U16T<BE>>(reloc_value);
+       last_offset = reloc_offset;
+     }
+ 
+     align(0x20);
+-    this->w.put<RELFileFooterT<BE>>(footer);
++    this->w.template put<RELFileFooterT<BE>>(footer);
+ 
+     return std::move(this->w.str());
+   }
+diff --git a/src/ItemParameterTable.cc b/src/ItemParameterTable.cc
+index c9cfeac..f510871 100644
+--- a/src/ItemParameterTable.cc
++++ b/src/ItemParameterTable.cc
+@@ -2459,10 +2459,10 @@ public:
+       : ItemParameterTable(),
+         data(data),
+         r(*this->data),
+-        root(&this->r.pget<RootT>(BE ? r.pget_u32b(r.size() - 0x10) : r.pget_u32l(r.size() - 0x10))) {
++        root(&this->r.template pget<RootT>(BE ? r.pget_u32b(r.size() - 0x10) : r.pget_u32l(r.size() - 0x10))) {
+     if constexpr (requires { this->root->unsealable_table; }) {
+-      const auto& co = this->r.pget<ArrayRefT<BE>>(this->root->unsealable_table);
+-      const auto* defs = &this->r.pget<UnsealableItem>(co.offset, co.count * sizeof(UnsealableItem));
++      const auto& co = this->r.template pget<ArrayRefT<BE>>(this->root->unsealable_table);
++      const auto* defs = &this->r.template pget<UnsealableItem>(co.offset, co.count * sizeof(UnsealableItem));
+       for (size_t z = 0; z < co.count; z++) {
+         this->unsealable_table.emplace(item_code_to_u32(defs[z].item));
+       }
+@@ -2471,22 +2471,22 @@ public:
+   ~BinaryItemParameterTableT() = default;
+ 
+   inline size_t indirect_lookup_2d_count(size_t base_offset, size_t co_index) const {
+-    return this->r.pget<ArrayRefT<BE>>(base_offset + sizeof(ArrayRefT<BE>) * co_index).count;
++    return this->r.template pget<ArrayRefT<BE>>(base_offset + sizeof(ArrayRefT<BE>) * co_index).count;
+   }
+ 
+   template <typename T>
+   const T& indirect_lookup_2d(size_t base_offset, size_t co_index, size_t item_index) const {
+-    const auto& co = this->r.pget<ArrayRefT<BE>>(base_offset + sizeof(ArrayRefT<BE>) * co_index);
++    const auto& co = this->r.template pget<ArrayRefT<BE>>(base_offset + sizeof(ArrayRefT<BE>) * co_index);
+     if (item_index >= (co.count + HasImplicitPlaceholders)) {
+       throw std::out_of_range("2-D array index out of range");
+     }
+-    return this->r.pget<T>(co.offset + sizeof(T) * item_index);
++    return this->r.template pget<T>(co.offset + sizeof(T) * item_index);
+   }
+ 
+   template <typename RawT, typename ParsedT>
+   const ParsedT& add_to_vector_cache(std::vector<ParsedT>& cache, size_t base_offset, size_t index) const {
+     while (cache.size() <= index) {
+-      cache.emplace_back(this->r.pget<RawT>(base_offset + sizeof(RawT) * cache.size()));
++      cache.emplace_back(this->r.template pget<RawT>(base_offset + sizeof(RawT) * cache.size()));
+     }
+     return cache[index];
+   }
+@@ -2572,11 +2572,11 @@ public:
+   }
+ 
+   virtual std::pair<uint8_t, uint8_t> find_tool_by_id(uint32_t id) const {
+-    const auto* cos = &this->r.pget<ArrayRefT<BE>>(
++    const auto* cos = &this->r.template pget<ArrayRefT<BE>>(
+         this->root->tool_table, this->num_tool_classes() * sizeof(ArrayRefT<BE>));
+     for (size_t z = 0; z < this->num_tool_classes(); z++) {
+       const auto& co = cos[z];
+-      const auto* defs = &this->r.pget<ToolT>(co.offset, sizeof(ToolT) * co.count);
++      const auto* defs = &this->r.template pget<ToolT>(co.offset, sizeof(ToolT) * co.count);
+       for (size_t y = 0; y < co.count; y++) {
+         if (defs[y].base.id == id) {
+           return std::make_pair(z, y);
+@@ -2632,14 +2632,14 @@ public:
+         return 0.0f;
+       }
+       if constexpr (requires { this->root->weapon_sale_divisor_table; }) {
+-        return this->r.pget<F32T<BE>>(this->root->weapon_sale_divisor_table + data1_1 * sizeof(F32T<BE>));
++        return this->r.template pget<F32T<BE>>(this->root->weapon_sale_divisor_table + data1_1 * sizeof(F32T<BE>));
+       } else {
+-        return this->r.pget<uint8_t>(this->root->weapon_integral_sale_divisor_table + data1_1 * sizeof(uint8_t));
++        return this->r.template pget<uint8_t>(this->root->weapon_integral_sale_divisor_table + data1_1 * sizeof(uint8_t));
+       }
+     }
+ 
+     if constexpr (requires { this->root->non_weapon_sale_divisor_table; }) {
+-      const auto& divisors = this->r.pget<NonWeaponSaleDivisorsT<BE>>(this->root->non_weapon_sale_divisor_table);
++      const auto& divisors = this->r.template pget<NonWeaponSaleDivisorsT<BE>>(this->root->non_weapon_sale_divisor_table);
+       if (data1_0 == 1) {
+         switch (data1_1) {
+           case 1:
+@@ -2654,7 +2654,7 @@ public:
+       }
+     } else {
+       if (data1_0 == 1) {
+-        const auto& divisors = this->r.pget<NonWeaponSaleDivisorsDCProtos>(
++        const auto& divisors = this->r.template pget<NonWeaponSaleDivisorsDCProtos>(
+             this->root->non_weapon_integral_sale_divisor_table);
+         switch (data1_1) {
+           case 1:
+@@ -2677,8 +2677,8 @@ public:
+     if (item_index >= 11) {
+       throw std::out_of_range("invalid mag feed item index");
+     }
+-    const auto& table_offsets = this->r.pget<MagFeedResultsListOffsetsT<BE>>(this->root->mag_feed_table);
+-    return this->r.pget<MagFeedResultsList>(table_offsets[table_index])[item_index];
++    const auto& table_offsets = this->r.template pget<MagFeedResultsListOffsetsT<BE>>(this->root->mag_feed_table);
++    return this->r.template pget<MagFeedResultsList>(table_offsets[table_index])[item_index];
+   }
+ 
+   virtual std::pair<uint32_t, uint32_t> get_star_value_index_range() const {
+@@ -2720,7 +2720,7 @@ public:
+       throw std::out_of_range("invalid special index");
+     }
+     while (this->specials.size() <= special) {
+-      this->specials.emplace_back(this->r.pget<SpecialT<BE>>(
++      this->specials.emplace_back(this->r.template pget<SpecialT<BE>>(
+           this->root->special_table + sizeof(SpecialT<BE>) * this->specials.size()));
+     }
+     return this->specials[special];
+@@ -2826,7 +2826,7 @@ public:
+ 
+   virtual size_t num_item_combinations() const {
+     if constexpr (requires { this->root->combination_table; }) {
+-      return this->r.pget<ArrayRefT<BE>>(this->root->combination_table).count;
++      return this->r.template pget<ArrayRefT<BE>>(this->root->combination_table).count;
+     } else {
+       return 0;
+     }
+@@ -2834,11 +2834,11 @@ public:
+ 
+   virtual const ItemCombination& get_item_combination(size_t index) const {
+     if constexpr (requires { this->root->combination_table; }) {
+-      const auto& co = this->r.pget<ArrayRefT<BE>>(this->root->combination_table);
++      const auto& co = this->r.template pget<ArrayRefT<BE>>(this->root->combination_table);
+       if (index >= co.count) {
+         throw std::logic_error("Item combination index out of range");
+       }
+-      return this->r.pget<ItemCombination>(co.offset + index * sizeof(ItemCombination));
++      return this->r.template pget<ItemCombination>(co.offset + index * sizeof(ItemCombination));
+     } else {
+       throw std::logic_error("Item combinations not available");
+     }
+@@ -2848,8 +2848,8 @@ public:
+     if constexpr (requires { this->root->sound_remap_table; }) {
+       if (!this->sound_remaps.has_value()) {
+         auto& ret = this->sound_remaps.emplace();
+-        const auto& co = this->r.pget<ArrayRefT<BE>>(this->root->sound_remap_table);
+-        const auto* entries = this->r.pget_array<SoundRemapTableOffsetsT<BE>>(co.offset, co.count);
++        const auto& co = this->r.template pget<ArrayRefT<BE>>(this->root->sound_remap_table);
++        const auto* entries = this->r.template pget_array<SoundRemapTableOffsetsT<BE>>(co.offset, co.count);
+         for (size_t z = 0; z < co.count; z++) {
+           auto& remaps = ret.emplace_back();
+           remaps.sound_id = entries[z].sound_id;
+@@ -2888,7 +2888,7 @@ public:
+ 
+   virtual size_t num_events() const {
+     if constexpr (requires { this->root->unwrap_table; }) {
+-      return this->r.pget<ArrayRefT<BE>>(this->root->unwrap_table).count;
++      return this->r.template pget<ArrayRefT<BE>>(this->root->unwrap_table).count;
+     } else {
+       return 0;
+     }
+@@ -2896,12 +2896,12 @@ public:
+ 
+   virtual std::pair<const EventItem*, size_t> get_event_items(uint8_t event_number) const {
+     if constexpr (requires { this->root->unwrap_table; }) {
+-      const auto& co = this->r.pget<ArrayRefT<BE>>(this->root->unwrap_table);
++      const auto& co = this->r.template pget<ArrayRefT<BE>>(this->root->unwrap_table);
+       if (event_number >= co.count) {
+         throw std::out_of_range("invalid event number");
+       }
+-      const auto& event_co = this->r.pget<ArrayRefT<BE>>(co.offset + sizeof(ArrayRefT<BE>) * event_number);
+-      const auto* defs = &this->r.pget<EventItem>(event_co.offset, event_co.count * sizeof(EventItem));
++      const auto& event_co = this->r.template pget<ArrayRefT<BE>>(co.offset + sizeof(ArrayRefT<BE>) * event_number);
++      const auto* defs = &this->r.template pget<EventItem>(event_co.offset, event_co.count * sizeof(EventItem));
+       return std::make_pair(defs, event_co.count);
+     } else {
+       return std::make_pair(nullptr, 0);
+diff --git a/src/MagMetadataTable.cc b/src/MagMetadataTable.cc
+index 5236d95..4f83193 100644
+--- a/src/MagMetadataTable.cc
++++ b/src/MagMetadataTable.cc
+@@ -267,13 +267,13 @@ template <typename HeaderT, typename RootT, size_t NumMags, size_t NumColors, bo
+ class BinaryMagMetadataTableT : public MagMetadataTable {
+ public:
+   explicit BinaryMagMetadataTableT(std::shared_ptr<const std::string> data)
+-      : data(data), r(*data), root(&r.pget<RootT>(this->r.pget<U32T<BE>>(this->data->size() - 0x10))) {}
++      : data(data), r(*data), root(&r.pget<RootT>(this->r.template pget<U32T<BE>>(this->data->size() - 0x10))) {}
+   virtual ~BinaryMagMetadataTableT() = default;
+ 
+   template <typename RawT, typename ParsedT>
+   const ParsedT& add_to_vector_cache(std::vector<ParsedT>& cache, size_t base_offset, size_t index) const {
+     while (cache.size() <= index) {
+-      cache.emplace_back(this->r.pget<RawT>(base_offset + sizeof(RawT) * cache.size()));
++      cache.emplace_back(this->r.template pget<RawT>(base_offset + sizeof(RawT) * cache.size()));
+     }
+     return cache[index];
+   }
+@@ -283,7 +283,7 @@ public:
+   }
+ 
+   virtual size_t num_motion_entries(bool use_second_table) const {
+-    const auto& tables = this->r.pget<MotionReferenceTables<BE>>(this->root->motion_tables);
++    const auto& tables = this->r.template pget<MotionReferenceTables<BE>>(this->root->motion_tables);
+     return get_rel_array_count<MotionReferences>(
+         this->all_start_offsets(), use_second_table ? tables.second_ref_table : tables.first_ref_table);
+   }
+@@ -292,9 +292,9 @@ public:
+     if (index >= this->num_motion_entries(use_second_table)) {
+       throw std::logic_error("Invalid motion reference index");
+     }
+-    const auto& tables = this->r.pget<MotionReferenceTables<BE>>(this->root->motion_tables);
++    const auto& tables = this->r.template pget<MotionReferenceTables<BE>>(this->root->motion_tables);
+     uint32_t array_offset = use_second_table ? tables.second_ref_table : tables.first_ref_table;
+-    return this->r.pget<MotionReferences>(array_offset + sizeof(MotionReferences) * index);
++    return this->r.template pget<MotionReferences>(array_offset + sizeof(MotionReferences) * index);
+   }
+ 
+   virtual std::pair<uint8_t, uint8_t> get_unknown_a2(size_t index) const {

@@ -81,6 +81,7 @@ static void imp_socket(Cpu *c) {
 }
 static void imp_closesocket(Cpu *c) { int fd = fd_of(ARG(0)); if (fd < 0 || close(fd)) fail(c); else RET(0); }
 static void imp_shutdown(Cpu *c) { int fd = fd_of(ARG(0)); if (fd < 0 || shutdown(fd, (int)ARG(1))) fail(c); else RET(0); }
+volatile int net_local_wait;   // set while a bundled server is running (platform layer)
 static void imp_connect(Cpu *c) {
     int fd = fd_of(ARG(0));
     struct sockaddr_in sa; memset(&sa, 0, sizeof sa);
@@ -89,6 +90,12 @@ static void imp_connect(Cpu *c) {
     if (sa.sin_addr.s_addr == htonl(INADDR_LOOPBACK)) server_override(&sa.sin_addr);
     char ip[32]; inet_ntop(AF_INET, &sa.sin_addr, ip, sizeof ip);
     int r = connect(fd, (struct sockaddr *)&sa, sizeof sa);
+    // The bundled server (Android) may still be starting: wait for it rather than fail the login.
+    for (int tries = 0; r && errno == ECONNREFUSED && net_local_wait && sa.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && tries < 240; tries++) {
+        if (!tries) fprintf(stderr, "[net] %s:%u not listening yet: waiting for the server\n", ip, ntohs(sa.sin_port));
+        usleep(250000);
+        r = connect(fd, (struct sockaddr *)&sa, sizeof sa);
+    }
     fprintf(stderr, "[net] connect %s:%u -> %s\n", ip, ntohs(sa.sin_port), r ? strerror(errno) : "ok");
     if (r) fail(c); else RET(0);
 }

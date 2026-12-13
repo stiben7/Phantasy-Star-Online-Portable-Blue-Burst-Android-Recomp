@@ -167,7 +167,7 @@ JNIEXPORT void JNICALL Java_com_psobb_port_PsoActivity_nativeKey(JNIEnv *e, jcla
 // ---- settings overlay (PsoActivity): live values, by name ------------------------------------------
 extern float cam_sens_x, cam_sens_y;
 extern int cam_invert_x, cam_invert_y, cam_follow;
-extern volatile int gl_interp_want, gl_aniso, gl_hud_wide;
+extern volatile int gl_interp_want, gl_aniso, gl_hud_wide, net_local_wait;
 extern int gl_interp_get(void);
 extern void camera_settings_init(void);
 JNIEXPORT void JNICALL Java_com_psobb_port_PsoActivity_nativeSetting(JNIEnv *e, jclass c, jstring key, jfloat v) {
@@ -181,6 +181,7 @@ JNIEXPORT void JNICALL Java_com_psobb_port_PsoActivity_nativeSetting(JNIEnv *e, 
     else if (!strcmp(k, "fps")) gl_interp_want = v >= 120 ? 4 : v >= 60 ? 2 : 1;
     else if (!strcmp(k, "aniso")) gl_aniso = (int)v;
     else if (!strcmp(k, "hud_wide")) gl_hud_wide = v != 0;
+    else if (!strcmp(k, "server_local")) net_local_wait = v != 0;
     fprintf(stderr, "[settings] %s = %g\n", k, v);
     (*e)->ReleaseStringUTFChars(e, key, k);
     (void)c;

@@ -28,7 +28,15 @@ and other 2D markers keep the game's untilted placement.
 
 ## Server
 
-The game connects to `localhost`. Two ways to reach newserv on the PC:
+The app runs its own newserv (when the APK was built with it, see the top README): on start it
+unpacks newserv's data into the app's private storage and starts the server in the background; it
+stops with the game. The game's `localhost` connections reach it, and a login waits while it is still
+starting. Saves (characters, bank, guild cards, accounts in `players`, `licenses`, `teams`) come with
+the first install and are never overwritten by an update. newserv's patch folder holds links to the
+game's own files in `files/game/data`, so it reads the same data and never replaces any of it. Its
+output is in `files/newserv.log`.
+
+To play against newserv on a PC instead:
 
 - **USB:** `./android/adb_reverse.sh` tunnels newserv's ports from the phone to the PC (rerun after reconnecting the cable).
 - **Wi-Fi:** put the PC's LAN address or host name in `files/game/server.txt`. The game's `localhost` and every

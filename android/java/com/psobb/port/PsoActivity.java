@@ -26,6 +26,7 @@ public class PsoActivity extends NativeActivity {
     static native float nativeGetSetting(String key);
 
     private SettingsOverlay overlay;
+    private ServerLauncher server;
 
     private TextSink sink;
     private boolean shown;
@@ -34,6 +35,8 @@ public class PsoActivity extends NativeActivity {
         super.onCreate(b);
         overlay = new SettingsOverlay(this);
         overlay.pushSaved();
+        server = new ServerLauncher(this);
+        server.start();
         sink = new TextSink(this);
         addContentView(sink, new ViewGroup.LayoutParams(1, 1));
         getWindow().getDecorView().setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
@@ -44,6 +47,11 @@ public class PsoActivity extends NativeActivity {
                 return v.onApplyWindowInsets(in);
             }
         });
+    }
+
+    @Override protected void onDestroy() {
+        server.stop();
+        super.onDestroy();
     }
 
     @Override public void onWindowFocusChanged(boolean focus) {

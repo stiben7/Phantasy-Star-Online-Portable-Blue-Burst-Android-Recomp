@@ -3,8 +3,8 @@ analysis/ghidra/
 analysis/out/
 analysis/run_nodll/
 analysis/*.log
-newserv/
-newserv-release/
+/newserv/
+/newserv-release/
 build/
 gen/
 *.exe
@@ -14,3 +14,4 @@ gen/
 *.gsl
 *.pcode
 *.pcode.gz
+third_party/

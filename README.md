@@ -11,9 +11,9 @@ Direct3D 8 on top of OpenGL ES 3).
 > trademarks belong to their owners. This repository has **no game code and no game assets**: you must provide your
 > own copy of the game, and the recompiled code is generated on your machine from it.
 
-**Servers:** the port connects to a server you run yourself, such as [newserv](https://github.com/fuzziqersoftware/newserv)
-on your PC. It is not meant for Ephinea's or any other public server, and it does nothing to get around their
-anti-cheat.
+**Servers:** the app bundles [newserv](https://github.com/fuzziqersoftware/newserv) and runs it on the device, so it
+plays on its own, offline; it can also connect to a newserv you run on a PC. It is not meant for Ephinea's or any
+other public server, and it does nothing to get around their anti-cheat.
 
 ## Status
 
@@ -40,7 +40,11 @@ parties and missions run.
    `analysis/scripts/ExportPcode.java` (arguments `@recomp/extras.txt @recomp/branch_extras.txt`) to
    `analysis/out/all.pcode.gz`.
 3. Generate the C code: `python recomp/gen.py analysis/out/all.pcode.gz gen/all recomp/seh.txt`.
-4. Build the APK: `./build_apk.sh` (set `ANDROID_SDK` if the SDK isn't in the default place) → `build/psobb.apk`.
+4. Optional, the bundled server: `./android/newserv/build.sh` fetches newserv and its libraries and builds it for
+   Android; `./build_apk.sh` then packs it with newserv's data folder (`NEWSERV_SYSTEM`, default
+   `newserv-release/release/system`, from a newserv release, including any saves in it). Without it the APK has no
+   server and needs one on a PC.
+5. Build the APK: `./build_apk.sh` (set `ANDROID_SDK` if the SDK isn't in the default place) → `build/psobb.apk`.
 
 Installing, adding your game files, reaching the server and the controls are covered in
 [android/README.md](android/README.md).

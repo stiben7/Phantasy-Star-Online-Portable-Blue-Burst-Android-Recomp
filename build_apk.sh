@@ -26,12 +26,17 @@ rm -rf build/apk/classes build/apk/dex; mkdir -p build/apk/classes build/apk/dex
 "$JBR/bin/javac.exe" -source 8 -target 8 -nowarn -Xlint:-options -bootclasspath "$SDK/platforms/android-37.0/android.jar" \
   -d build/apk/classes $(find android/java -name '*.java')
 JAVA_HOME="$JBR" "$BT/d8.bat" --min-api 30 --lib "$SDK/platforms/android-37.0/android.jar" --output build/apk/dex $(find build/apk/classes -name '*.class')
+python android/stage_newserv.py "$NDK/llvm-strip.exe"   # the bundled server (build/newserv), if built
 python - <<'PY'
-import zipfile, shutil
+import zipfile, shutil, os
 shutil.copy('build/apk/base.apk', 'build/apk/unaligned.apk')
 with zipfile.ZipFile('build/apk/unaligned.apk', 'a') as z:
     z.write('build/apk/dex/classes.dex', 'classes.dex')
     z.write('build/apk/lib/arm64-v8a/libpsobb.so', 'lib/arm64-v8a/libpsobb.so', compress_type=zipfile.ZIP_STORED)
+    for d, _, names in os.walk('build/newserv'):
+        for n in names:
+            p = os.path.join(d, n)
+            z.write(p, os.path.relpath(p, 'build/newserv').replace(os.sep, '/'), compress_type=zipfile.ZIP_DEFLATED)
 PY
 "$BT/zipalign.exe" -f -P 16 4 build/apk/unaligned.apk build/apk/aligned.apk
 JAVA_HOME=${JAVA_HOME:-"C:/Program Files/Android/Android Studio/jbr"} "$BT/apksigner.bat" sign \

@@ -36,6 +36,7 @@ struct Resource {
     uint32_t mem, size;
     uint32_t fvf;                   // vertex buffers
     int dirty;                      // guest data changed since the last GL upload
+    int screen_copy;                // holds a copy of the rendered screen (CopyRects from a render target)
     int palette_ver;                // palette version used for the last P8 upload
     // GL
     unsigned gl, gl_rb;             // texture/buffer name; renderbuffer for plain render targets

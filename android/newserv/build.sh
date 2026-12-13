@@ -45,7 +45,8 @@ COMMON="-G Ninja -DCMAKE_TOOLCHAIN_FILE=$(w "$NDKROOT/build/cmake/android.toolch
 cmake -S "$TP/phosg" -B "$TP/build-phosg" $COMMON -DCMAKE_CXX_FLAGS="-Wno-error -Wno-invalid-constexpr"
 cmake --build "$TP/build-phosg" -j16 && cmake --install "$TP/build-phosg"
 cmake -S "$TP/resource_dasm" -B "$TP/build-rd" $COMMON -DCMAKE_CXX_FLAGS="-Wno-error -Wno-invalid-constexpr"
-cmake --build "$TP/build-rd" -j16 -- -k 0 || true   # smssynth (a tool, not needed) fails with the NDK
+echo "(errors from smssynth below are expected: it's an audio tool newserv doesn't need, and the NDK can't build it)"
+cmake --build "$TP/build-rd" -j16 -- -k 0 || true
 [ -f "$TP/build-rd/libresource_file.a" ]
 [ -f "$TP/build-rd/smssynth" ] || : > "$TP/build-rd/smssynth"
 cmake --install "$TP/build-rd"

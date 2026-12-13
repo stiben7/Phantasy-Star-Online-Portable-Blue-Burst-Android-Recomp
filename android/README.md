@@ -8,15 +8,16 @@ Log: `adb logcat -s psobb` or `files/log.txt`.
 
 Controls: the controller is a DirectInput gamepad to the game (what x360ce-style wrappers do on
 PC), so movement is analog and the game's own pad settings apply. It reports X/Y = left stick,
-Rx/Ry = right stick, Z = triggers, a POV hat = d-pad, and buttons 0-11 = A B X Y L1 R1 Select
-Start L3 R3 L2 R2 (L3 is kept for the soft keyboard). The right stick turns the camera (the port's
+Rx/Ry = right stick, Z = triggers, a POV hat = d-pad, and buttons 0-11 = A X B Y R1 L1 Start
+Select L3 R3 L2 R2 (in that order so the game's default layout gives B = cancel, L1 = camera
+recentre) (L3 is kept for the soft keyboard). The right stick turns the camera (the port's
 version of Ephinea's "Analog Camera Control"; `PSO_CAM_INVERT=1` reverses it); the game's own
 recentre button still works. `PSO_PAD=0` turns this off; the pad then
 types keys instead (A = Enter, B = Escape, X/Y/R1 = Z/X/C, L1 = Ctrl, R2 = Shift, L2 = Space,
 d-pad / stick = arrows; override with `files/game/keymap.txt`, lines
 `<android keycode> <DIK hex> <VK hex>`). Touch = mouse. Up/down on the right stick tilts the camera over or under the character
 (`PSO_CAM_INVERT_Y=1` flips it), starting from the camera's current angle and holding the angle chosen
-while the game would re-angle it for terrain; R1 or a new area gives the angle back to the game. The game's auto camera (swinging behind the character while walking,
+while the game would re-angle it for terrain; L1 (recentre) or a new area gives the angle back to the game. The game's auto camera (swinging behind the character while walking,
 and after standing still) is off, since the stick turns the camera; the recentre button still works.
 `PSO_CAM_FOLLOW=1` turns auto camera back on. The tilt is applied to the drawn view only, so name tags
 and other 2D markers keep the game's untilted placement.

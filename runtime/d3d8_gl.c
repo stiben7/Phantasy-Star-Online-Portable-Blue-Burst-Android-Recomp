@@ -610,22 +610,31 @@ static GLenum gl_wrap(uint32_t a) { return a == 2 || a == 5 ? GL_MIRRORED_REPEAT
 // chose (dinput.c: cam_hold, while cam_manual). Applied here, to the view matrix used for drawing only (the game's own copy, which it
 // may read back, is unchanged): V' = V * T(0,0,dist) * Rx(pitch) * T(0,0,-dist) in D3D row-vector
 // convention, the target being at (0,0,-dist) in this right-handed view space. Only the game's main camera view (the matrix at 0xacbf80) is tilted.
+// Whether a draw uses that view, and the distance, are decided when the draw is recorded (RState
+// tilt_dist): by the time it is drawn the game may have run another tick and moved its camera, and
+// a check then would leave some frames untilted, which shook the picture.
 extern int cam_manual;
 extern float cam_hold, cam_hold_prev;
-static const float *tilt_ref;   // while replaying a blended frame: the view the game set for this draw
+static int tilt_fixed;          // while replaying: tilt_dist below is the recorded draw's
+static float tilt_dist;
 static float replay_t = 1;      // blend position of the frame being drawn
 static void interp_flush(Device *d);
-static const float *tilted_view(const float *v, float *out) {
-    if (!cam_manual) return v;
-    const float *main_view = (const float *)(G + 0xacbf80), *ref = tilt_ref ? tilt_ref : v;
-    for (int i = 0; i < 16; i++) if (fabsf(ref[i] - main_view[i]) > 1e-3f) return v;
+static float main_view_dist(const float *v) {   // -distance to the camera's target if v is the main view (else 0)
+    if (!cam_manual) return 0;
+    const float *main_view = (const float *)(G + 0xacbf80);
+    for (int i = 0; i < 16; i++) if (fabsf(v[i] - main_view[i]) > 1e-3f) return 0;
     uint32_t cam = LD32(0xa48a54);
-    if (!cam || LD32(cam) != 0xafc590u) return v;
+    if (!cam || LD32(cam) != 0xafc590u) return 0;
     float e[3], t[3];
     memcpy(e, G + cam + 0x178, 12); memcpy(t, G + cam + 0x184, 12);
     float dist = sqrtf((t[0] - e[0]) * (t[0] - e[0]) + (t[1] - e[1]) * (t[1] - e[1]) + (t[2] - e[2]) * (t[2] - e[2]));
-    if (!(dist > 1 && dist < 10000)) return v;
-    dist = -dist;   // Ninja's view space is right-handed: the camera looks down -z, so the target is at z = -dist
+    if (!(dist > 1 && dist < 10000)) return 0;
+    return -dist;   // Ninja's view space is right-handed: the camera looks down -z, so the target is at z = -dist
+}
+static const float *tilted_view(const float *v, float *out) {
+    if (!cam_manual) return v;
+    float dist = tilt_fixed ? tilt_dist : main_view_dist(v);
+    if (dist == 0) return v;
     // the game's pitch in this view (forward y = row 1, column 2), and the turn that reaches the chosen one
     float fy = v[6] > 1 ? 1 : v[6] < -1 ? -1 : v[6];
     float pitch = cam_hold_prev + (cam_hold - cam_hold_prev) * replay_t - asinf(fy);
@@ -1001,6 +1010,7 @@ void gl_copy_surface(Device *d, Surface *src, const int *r, Surface *dst, int dx
     interp_flush(d);
     static int warned;
     if (!warned++) fprintf(stderr, "[gl] CopyRects between GPU surfaces: using framebuffer blit\n");
+    if (dst->parent) dst->parent->screen_copy = 1; else if (dst->own) dst->own->screen_copy = 1;
     Surface *ort = d->rt, *ods = d->ds;
     d->ds = NULL;
     d->rt = src; bind_target(d);
@@ -1151,6 +1161,7 @@ typedef struct {
     uint32_t stride0, base_vertex, vshader, pshader;
     Surface *rt, *ds;
     int cur_palette;
+    float tilt_dist;   // camera tilt: -distance to the target if this draw uses the main camera view, else 0
 } RState;
 enum { RC_DRAW, RC_DRAW_IDX, RC_DRAW_UP, RC_DRAW_IDX_UP, RC_CLEAR };
 typedef struct {
@@ -1162,6 +1173,7 @@ typedef struct {
     uint64_t key;
     int match;
     int8_t anchor;   // widescreen HUD: -1 = drawn against the left screen edge, +1 the right, 0 centred
+    uint32_t ra[4];  // PSO_DRAW_TRACE: return addresses found on the guest stack at the draw
 } RCmd;
 typedef struct {
     RCmd *cmd; int ncmd, capcmd;
@@ -1187,6 +1199,7 @@ static int rec_active(void) { return (interp_frames() > 1 || gl_hud_wide) && !rf
 // menu's frame, text and highlight stay one group); a window lying wholly in the left part of the
 // 4:3 area is drawn against the left screen edge, one wholly in the right part against the right
 // edge, and anything spanning the middle stays where it is. Nothing gets split from its window.
+static int draw_trace_on(void);
 static int hud_box(Device *d, const RFrame *f, const RCmd *c, float *b) {
     const RState *s = &f->st[c->state];
     if ((s->vshader & FVF_POSMASK) != FVF_XYZRHW || s->rt != d->backbuffer || !is_screen(d, s->rt)) return 0;
@@ -1211,35 +1224,176 @@ static int hud_box(Device *d, const RFrame *f, const RCmd *c, float *b) {
         if (xy[0] > b[2]) b[2] = xy[0];
         if (xy[1] > b[3]) b[3] = xy[1];
     }
+    if (b[2] - b[0] < 0.5f || b[3] - b[1] < 0.5f) return 0;   // zero-size: draws nothing, joins nothing (the
+                                                             // dialogue's edge strips linked the panel to the middle)
     return !(b[0] <= 1.0f && b[2] >= (float)vir_w - 1.0f);   // full-width backgrounds stretch instead
+}
+// PSO_HUD_DUMP=1: every 300 frames, list the transformed (non-rhw) draws on the screen with their
+// viewport, whether the projection is orthographic, and their box in 640x480 units (diagnostics).
+static int hud_dump_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("PSO_HUD_DUMP"); on = e && atoi(e); } return on; }
+static void hud_dump(Device *d, const RFrame *f) {
+    static int on = -1, frame;
+    if (on < 0) { const char *e = getenv("PSO_HUD_DUMP"); on = e && atoi(e); }
+    if (!on || ++frame % 300) return;
+    fprintf(stderr, "[huddump] frame %d: %d draws\n", frame, f->ncmd);
+    for (int i = 0; i < f->ncmd; i++) {
+        const RCmd *c = &f->cmd[i]; const RState *s = &f->st[c->state];
+        if ((s->vshader & FVF_POSMASK) == FVF_XYZRHW || !is_screen(d, s->rt)) continue;
+        const float *p = s->proj;
+        int ortho = p[3] == 0 && p[7] == 0 && p[11] == 0 && p[15] == 1;
+        const uint8_t *base = NULL; uint32_t stride = 0, first = 0, n = 0;
+        if (c->type == RC_DRAW_UP || c->type == RC_DRAW_IDX_UP) {
+            stride = c->type == RC_DRAW_UP ? c->a[3] : c->a[5]; base = f->data + c->voff; n = stride ? (uint32_t)(c->vlen / stride) : 0;
+        } else if ((c->type == RC_DRAW || c->type == RC_DRAW_IDX) && s->stream0) {
+            stride = s->stride0 ? s->stride0 : fvf_stride(s->vshader); base = G + s->stream0->mem;
+            if (c->type == RC_DRAW) { first = c->a[1]; n = prim_verts(c->a[0], c->a[2]); } else { first = s->base_vertex + c->a[1]; n = c->a[2]; }
+            if ((size_t)(first + n) * stride > s->stream0->size) n = 0;
+        }
+        float b[4] = {1e30f, 1e30f, -1e30f, -1e30f};
+        float m[16], wv[16];
+        for (int r = 0; r < 4; r++) for (int k = 0; k < 4; k++) {
+            float a = 0; for (int j = 0; j < 4; j++) a += s->world[0][r * 4 + j] * s->view[j * 4 + k]; wv[r * 4 + k] = a; }
+        for (int r = 0; r < 4; r++) for (int k = 0; k < 4; k++) {
+            float a = 0; for (int j = 0; j < 4; j++) a += wv[r * 4 + j] * p[j * 4 + k]; m[r * 4 + k] = a; }
+        for (uint32_t v = 0; v < n && v < 4096; v++) {
+            float q[3]; memcpy(q, base + (size_t)(first + v) * stride, 12);
+            float o[4]; for (int k = 0; k < 4; k++) o[k] = q[0] * m[k] + q[1] * m[4 + k] + q[2] * m[8 + k] + m[12 + k];
+            if (o[3] <= 1e-6f) continue;
+            float sx = s->vp.x + (o[0] / o[3] + 1) * 0.5f * s->vp.w, sy = s->vp.y + (1 - o[1] / o[3]) * 0.5f * s->vp.h;
+            if (sx < b[0]) b[0] = sx; if (sy < b[1]) b[1] = sy; if (sx > b[2]) b[2] = sx; if (sy > b[3]) b[3] = sy;
+        }
+        fprintf(stderr, "[huddump] %d type %d vp %d %d %d %d ortho %d n %u box %.0f %.0f %.0f %.0f z %d\n", i, c->type,
+                (int)s->vp.x, (int)s->vp.y, (int)s->vp.w, (int)s->vp.h, ortho, n, b[0], b[1], b[2], b[3], (int)s->rs[7]);
+    }
 }
 static int uf_find(int *p, int i) { while (p[i] != i) { p[i] = p[p[i]]; i = p[i]; } return i; }
 static void hud_groups(Device *d, RFrame *f) {
+    hud_dump(d, f);
     for (int i = 0; i < f->ncmd; i++) f->cmd[i].anchor = 0;
     if (!gl_hud_wide || scr_w * vir_h <= vir_w * scr_h) return;   // the screen is no wider than the game
     static int *idx, *par, cap; static float (*box)[4];
     if (f->ncmd > cap) { cap = f->ncmd * 2; idx = realloc(idx, cap * sizeof *idx); par = realloc(par, cap * sizeof *par); box = realloc(box, cap * sizeof *box); }
     int n = 0;
     for (int i = 0; i < f->ncmd; i++) if (hud_box(d, f, &f->cmd[i], box[n])) { idx[n] = i; par[n] = n; n++; }
-    const float pad = 2.0f;
-    for (int i = 0; i < n; i++)
-        for (int j = i + 1; j < n; j++)
-            if (box[i][0] <= box[j][2] + pad && box[j][0] <= box[i][2] + pad && box[i][1] <= box[j][3] + pad && box[j][1] <= box[i][3] + pad) {
-                int a = uf_find(par, i), b = uf_find(par, j);
-                if (a != b) par[a] = b;
-            }
+    // Touching pieces join into windows, drawn in any order (a menu's title pill, frame and items are
+    // drawn apart). Screen effects join nothing: a run of touching pieces, drawn over a 3D scene, that
+    // tiles the whole screen (the flash when a dialogue advances; joining it pulled the status panel
+    // into the middle for a moment).
+    const float pad = 2.0f, W = (float)vir_w, H = (float)vir_h;
+    static unsigned char *fx; static int fxcap;
+    if (n > fxcap) { fxcap = n * 2; fx = realloc(fx, fxcap); }
+    int first3d = -1;   // the first draw of a 3D scene
+    for (int i = 0; i < f->ncmd && first3d < 0; i++) {
+        const RCmd *c = &f->cmd[i]; const RState *st = &f->st[c->state];
+        if (c->type <= RC_DRAW_IDX_UP && (st->vshader & FVF_POSMASK) != FVF_XYZRHW && is_screen(d, st->rt)) first3d = i;
+    }
+    int has3d = first3d >= 0;
+    static int trace_frame;
+    if (draw_trace_on() && !has3d && ++trace_frame % 60 == 0) {
+        fprintf(stderr, "[drawtrace] 2D frame, %d pieces\n", n);
+        for (int i = 0; i < n; i++)
+            fprintf(stderr, "[drawtrace]   cmd %d box %.0f,%.0f-%.0f,%.0f from %08x %08x %08x %08x\n", idx[i], box[i][0], box[i][1], box[i][2], box[i][3],
+                    f->cmd[idx[i]].ra[0], f->cmd[idx[i]].ra[1], f->cmd[idx[i]].ra[2], f->cmd[idx[i]].ra[3]);
+    }
+    // pieces showing a texture the game rendered into (a snapshot of the scene, drawn as tiles during
+    // the dialogue flash in place of the 3D scene) are the scene, not windows
+    #define SCENE_TEX(i) (f->st[f->cmd[idx[i]].state].tex[0] && ((f->st[f->cmd[idx[i]].state].tex[0]->usage & USAGE_RENDERTARGET) || f->st[f->cmd[idx[i]].state].tex[0]->screen_copy))
+    #define ADDITIVE(i) (f->st[f->cmd[idx[i]].state].rs[27] && f->st[f->cmd[idx[i]].state].rs[20] == 2)   // ALPHABLENDENABLE, DESTBLEND ONE
+    int snapshot = 0;
+    for (int i = 0; i < n; i++) { fx[i] = SCENE_TEX(i); snapshot |= fx[i]; }
+    // in such a frame, the glow drawn over the snapshot (additive sprites, many running off the screen)
+    // is part of the effect too
+    if (snapshot)
+        for (int i = 0; i < n; i++)
+            if (ADDITIVE(i) || box[i][0] < -4 || box[i][1] < -4 || box[i][2] > W + 4 || box[i][3] > H + 4) fx[i] = 1;
+    #define TOUCH(i, j) (box[i][0] <= box[j][2] + pad && box[j][0] <= box[i][2] + pad && box[i][1] <= box[j][3] + pad && box[j][1] <= box[i][3] + pad)
     static float (*gb)[4]; static int gcap;
     if (n > gcap) { gcap = n * 2; gb = realloc(gb, gcap * sizeof *gb); }
+    if (has3d) {   // runs of consecutive touching pieces that tile the whole screen
+        for (int i = 0; i + 1 < n; i++)
+            if (!fx[i] && !fx[i + 1] && TOUCH(i, i + 1)) { int a = uf_find(par, i), b = uf_find(par, i + 1); if (a != b) par[a] = b; }
+        for (int i = 0; i < n; i++) { gb[i][0] = gb[i][1] = 1e30f; gb[i][2] = gb[i][3] = -1e30f; }
+        for (int i = 0; i < n; i++) {
+            float *g = gb[uf_find(par, i)];
+            for (int k = 0; k < 2; k++) { if (box[i][k] < g[k]) g[k] = box[i][k]; if (box[i][k + 2] > g[k + 2]) g[k + 2] = box[i][k + 2]; }
+        }
+        for (int i = 0; i < n; i++)   // drawn over the scene (a backdrop drawn before it is not an effect)
+            if (idx[i] > first3d) { float *g = gb[uf_find(par, i)]; if (g[0] <= 1 && g[2] >= W - 1 && g[1] <= 1 && g[3] >= H * 0.9f) fx[i] = 1; }
+        for (int i = 0; i < n; i++) par[i] = i;
+    }
+    // Pieces meeting at an edge or corner join; overlapping pieces join when the overlap is at least a
+    // quarter of the smaller one. A letter (no bigger than 16x16) joins anything bigger only when at
+    // least half of it lies inside. (A speech bubble brushes the character name under the status
+    // panel, or lies over the bottom strip of the panel's box, without belonging to it.)
+    // Pieces that sat at a screen edge in the last frame, at the same place, keep to their window: a
+    // new piece joins one only when at least half of it lies inside (numbers changing in the status
+    // panel), so a speech bubble or an effect that merely touches the panel cannot pull it inward.
+    static int (*prev)[5]; static int nprev, prevcap;
+    static signed char *sa; static int sacap;
+    if (n > sacap) { sacap = n * 2; sa = realloc(sa, sacap); }
+    for (int i = 0; i < n; i++) {
+        sa[i] = 0;
+        int b0 = (int)lrintf(box[i][0]), b1 = (int)lrintf(box[i][1]), b2 = (int)lrintf(box[i][2]), b3 = (int)lrintf(box[i][3]);
+        for (int k = 0; k < nprev; k++)
+            if (prev[k][0] == b0 && prev[k][1] == b1 && prev[k][2] == b2 && prev[k][3] == b3) { sa[i] = (signed char)prev[k][4]; break; }
+    }
+    #define SMALL(i) (box[i][2] - box[i][0] <= 16 && box[i][3] - box[i][1] <= 16)
+    for (int i = 0; i < n; i++)
+        for (int j = i + 1; j < n; j++) {
+            if (fx[i] || fx[j] || !TOUCH(i, j)) continue;
+            float ox = fminf(box[i][2], box[j][2]) - fmaxf(box[i][0], box[j][0]);
+            float oy = fminf(box[i][3], box[j][3]) - fmaxf(box[i][1], box[j][1]);
+            float ai = (box[i][2] - box[i][0]) * (box[i][3] - box[i][1]), aj = (box[j][2] - box[j][0]) * (box[j][3] - box[j][1]);
+            if (sa[i] != sa[j]) {
+                if (sa[i] && sa[j]) continue;   // held to different edges
+                float ao = sa[i] ? aj : ai;   // the newcomer must lie mostly inside
+                if (ox <= 0 || oy <= 0 || ox * oy < 0.5f * ao) continue;
+            } else if (SMALL(i) != SMALL(j)) {
+                float area = SMALL(i) ? ai : aj;
+                if (ox <= 0 || oy <= 0 || ox * oy < 0.5f * area) continue;
+            } else if (ox > pad && oy > pad && ox * oy < 0.25f * fminf(ai, aj)) continue;   // a thin overlap (a
+                // bubble over the bottom strip of the status panel's box); pieces meeting at an edge still join
+            int a = uf_find(par, i), b = uf_find(par, j); if (a != b) par[a] = b;
+        }
+    #undef SMALL
     for (int i = 0; i < n; i++) { gb[i][0] = gb[i][1] = 1e30f; gb[i][2] = gb[i][3] = -1e30f; }
     for (int i = 0; i < n; i++) {
         float *g = gb[uf_find(par, i)];
         if (box[i][0] < g[0]) g[0] = box[i][0];
         if (box[i][2] > g[2]) g[2] = box[i][2];
     }
+    #undef TOUCH
+    #define REMEMBER_EDGE_PIECES() do { \
+        if (n > prevcap) { prevcap = n * 2; prev = realloc(prev, prevcap * sizeof *prev); } \
+        nprev = 0; \
+        for (int i = 0; i < n; i++) if (f->cmd[idx[i]].anchor) { \
+            prev[nprev][0] = (int)lrintf(box[i][0]); prev[nprev][1] = (int)lrintf(box[i][1]); \
+            prev[nprev][2] = (int)lrintf(box[i][2]); prev[nprev][3] = (int)lrintf(box[i][3]); \
+            prev[nprev][4] = f->cmd[idx[i]].anchor; nprev++; } } while (0)
+    int left = 0;
     for (int i = 0; i < n; i++) {
         float *g = gb[uf_find(par, i)];
-        f->cmd[idx[i]].anchor = g[2] <= (float)vir_w * 0.45f ? -1 : g[0] >= (float)vir_w * 0.55f ? 1 : 0;
+        f->cmd[idx[i]].anchor = fx[i] ? 0 : g[2] <= (float)vir_w * 0.45f ? -1 : g[0] >= (float)vir_w * 0.55f ? 1 : 0;
+        left += f->cmd[idx[i]].anchor < 0;
     }
+    REMEMBER_EDGE_PIECES();
+    // PSO_HUD_DUMP: when the status panel (the piece at the top-left corner) leaves the left edge, list
+    // the pieces of the window it joined (which draw pulled it into the middle).
+    static int last_panel, logs;
+    int tl = -1, panel = 0;
+    for (int i = 0; i < n; i++) if (!fx[i] && box[i][0] < 120 && box[i][1] < 120 && box[i][2] > 150) { tl = i; break; }
+    if (tl >= 0) panel = f->cmd[idx[tl]].anchor < 0 ? 1 : 2;
+    if (hud_dump_on() && last_panel == 1 && panel == 2 && logs < 20) {
+        logs++;
+        int g = uf_find(par, tl);
+        fprintf(stderr, "[hudjump] %d pieces, panel cmd %d box %.0f,%.0f-%.0f,%.0f, its window:\n", n, idx[tl], box[tl][0], box[tl][1], box[tl][2], box[tl][3]);
+        for (int i = 0; i < n; i++) if (uf_find(par, i) == g)
+            fprintf(stderr, "[hudjump]   cmd %d box %.0f,%.0f-%.0f,%.0f tex %s blend %u/%u%s\n", idx[i], box[i][0], box[i][1], box[i][2], box[i][3],
+                    !f->st[f->cmd[idx[i]].state].tex[0] ? "none" : SCENE_TEX(i) ? "screen" : "file",
+                    f->st[f->cmd[idx[i]].state].rs[19], f->st[f->cmd[idx[i]].state].rs[20], f->st[f->cmd[idx[i]].state].rs[27] ? "" : " off");
+    }
+    if (panel) last_panel = panel;
+    (void)left;
 }
 
 static void st_fill(Device *d, RState *s) {
@@ -1251,6 +1405,7 @@ static void st_fill(Device *d, RState *s) {
     memcpy(s->clip, d->clip, sizeof s->clip); memcpy(s->tex, d->tex, sizeof s->tex);
     s->stream0 = d->stream[0]; s->stride0 = d->stream_stride[0]; s->indices = d->indices; s->base_vertex = d->base_vertex;
     s->vshader = d->vshader; s->pshader = d->pshader; s->rt = d->rt; s->ds = d->ds; s->cur_palette = d->cur_palette;
+    s->tilt_dist = main_view_dist(s->view);
 }
 static void st_load(Device *d, const RState *s) {
     memcpy(d->rs, s->rs, sizeof s->rs); memcpy(d->tss, s->tss, sizeof s->tss);
@@ -1262,6 +1417,18 @@ static void st_load(Device *d, const RState *s) {
     d->vshader = s->vshader; d->pshader = s->pshader; d->rt = s->rt; d->ds = s->ds; d->cur_palette = s->cur_palette;
 }
 
+extern Cpu *draw_cpu;
+static int draw_trace_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("PSO_DRAW_TRACE"); on = e && atoi(e); } return on; }
+static void draw_trace_stack(RCmd *c) {   // the first code addresses that follow a call instruction
+    if (!draw_trace_on() || !draw_cpu) return;
+    Cpu *cpu = draw_cpu; uint32_t sp = rd32(cpu->r + ESP); int k = 0;
+    for (uint32_t o = 0; o < 1024 && k < 4; o += 4) {
+        uint32_t v = LD32(sp + o);
+        if (v < 0x401006 || v >= 0x8EC000) continue;
+        if (G[v - 5] == 0xE8 || (G[v - 6] == 0xFF && (G[v - 5] & 0x38) == 0x10) || (G[v - 2] == 0xFF && (G[v - 1] & 0x38) == 0x10) || (G[v - 3] == 0xFF && (G[v - 2] & 0x38) == 0x10))
+            c->ra[k++] = v;
+    }
+}
 static RCmd *rec_cmd(Device *d, int type) {
     RFrame *f = &rf[rcur];
     if (f->nst == f->capst) { f->capst = f->capst ? f->capst * 2 : 256; f->st = realloc(f->st, (size_t)f->capst * sizeof *f->st); }
@@ -1272,6 +1439,7 @@ static RCmd *rec_cmd(Device *d, int type) {
     RCmd *c = &f->cmd[f->ncmd++];
     memset(c, 0, sizeof *c);
     c->type = (uint8_t)type; c->state = si; c->match = -1;
+    draw_trace_stack(c);
     return c;
 }
 static size_t rec_data(const void *p, size_t n) {
@@ -1397,6 +1565,22 @@ static const uint8_t *blend_verts(const RFrame *cur, const RCmd *c, const RFrame
         float dx = pa[0] - pb[0], dy = pa[1] - pb[1], dz = rhw ? 0 : pa[2] - pb[2];
         if (!(dx*dx + dy*dy + dz*dz < lim2)) return NULL;
     }
+    // 2D: only the same sprite moving blends. A letter paired with a different letter (text appearing
+    // or changing) or a sprite changing colour or image is drawn as it is, not slid between the two.
+    if (rhw)
+        for (size_t i = 0; i < n; i++)
+            if (memcmp(a + i * stride + 16, b + i * stride + 16, stride - 16)) return NULL;
+    // Letters are not blended at all: every copy of a letter is the same sprite, so when text appears
+    // or a page changes, one "e" gets paired with another "e" nearby and the in-between frame shows
+    // text sliding or doubled. Text keeps the game's own 30 per second.
+    if (rhw) {
+        float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+        for (size_t i = 0; i < n; i++) {
+            float pb[2]; memcpy(pb, b + i * stride, 8);
+            x0 = fminf(x0, pb[0]); x1 = fmaxf(x1, pb[0]); y0 = fminf(y0, pb[1]); y1 = fmaxf(y1, pb[1]);
+        }
+        if (x1 - x0 <= 24.0f && y1 - y0 <= 24.0f) return NULL;   // in the game's 640x480 units
+    }
     if (c->vlen > cap) { cap = c->vlen * 2; buf = realloc(buf, cap); }
     memcpy(buf, b, c->vlen);
     for (size_t i = 0; i < n; i++) {
@@ -1417,11 +1601,11 @@ static void replay(Device *d, RFrame *f, RFrame *prev, float t) {
         const RCmd *p = prev && c->match >= 0 ? &prev->cmd[c->match] : NULL;
         const RState *ps = p ? &prev->st[p->state] : NULL;
         int rhw = (s->vshader & FVF_POSMASK) == FVF_XYZRHW;
-        tilt_ref = NULL;
+        tilt_fixed = 1; tilt_dist = s->tilt_dist;
         if (prev) { ist_cmds++; if (p) ist_match++; }
         if (p && !rhw && memcmp(ps->view, s->view, 64)) { if (view_close(ps->view, s->view)) ist_vblend++; else ist_vcut++; }
         if (p && !rhw) {
-            if (view_close(ps->view, s->view)) { lerp_view(d->transforms[2], ps->view, s->view, t); tilt_ref = s->view; }
+            if (view_close(ps->view, s->view)) { lerp_view(d->transforms[2], ps->view, s->view, t); }
             for (int w = 0; w < 4; w++)
                 if (mat_close(ps->world[w], s->world[w], 400)) lerp_mat(d->transforms[256 + w], ps->world[w], s->world[w], t);
         }
@@ -1439,7 +1623,7 @@ static void replay(Device *d, RFrame *f, RFrame *prev, float t) {
         case RC_CLEAR: x_clear(d, c->a[0], c->vlen ? (const int32_t *)(f->data + c->voff) : NULL, c->a[2], c->a[3], c->z, c->a[4]); break;
         }
     }
-    tilt_ref = NULL; replay_t = 1; cur_anchor = 0;
+    tilt_fixed = 0; replay_t = 1; cur_anchor = 0;
     st_load(d, &live);
 }
 static void interp_flush(Device *d) {   // draw what was recorded now; the rest of this tick draws directly

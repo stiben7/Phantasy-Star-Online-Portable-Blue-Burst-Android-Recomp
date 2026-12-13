@@ -23,6 +23,8 @@ their anti-cheat.
   Windows structured exception handling) recompiled to C and built for ARM64.
 - A built-in server: the app starts newserv in the background and stops it with the game. Characters, bank, guild
   cards and teams are saved on the device. Login, the lobby, Pioneer 2, parties and missions work.
+- English text throughout, from Ephinea's own data: the port adds the three script commands Ephinea's NPC scripts
+  use (normally provided by its DLL), so its English town scripts run as they are.
 - Or play on a newserv on your PC, over USB or Wi-Fi.
 
 **Graphics**
@@ -30,9 +32,11 @@ their anti-cheat.
 - Widescreen: 3D fills 16:9 (Hor+), 2D menus keep their 4:3 proportions, and full-screen layers stretch to the
   edges.
 - **60 or 120 fps** on a 30 Hz game. Extra frames are drawn between the game's ticks, blending the camera and every
-  object's position, rotation and animated vertices; 120 switches the display to 120 Hz.
+  object's position, rotation and animated vertices; 120 switches the display to 120 Hz. Text keeps the game's own
+  30 updates per second, so it never smears while it appears or changes.
 - **Widescreen HUD:** the status panel and other side windows move out to the screen's edges instead of sitting at
-  the edges of the 4:3 area. Whole menus move together, so nothing is cut off.
+  the edges of the 4:3 area. Whole menus move together, so nothing is cut off, and a speech bubble or screen flash
+  passing over the status panel does not pull it back.
 - Anisotropic texture filtering up to 16x.
 - Direct3D 8 implemented on OpenGL ES 3, with persistently mapped streaming buffers that keep crowded areas smooth.
 

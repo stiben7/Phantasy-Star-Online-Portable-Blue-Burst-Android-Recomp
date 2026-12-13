@@ -1,3 +1,18 @@
+diff --git a/src/Client.cc b/src/Client.cc
+index 8fd0e78..b6eddab 100644
+--- a/src/Client.cc
++++ b/src/Client.cc
+@@ -1044,7 +1044,9 @@ void Client::load_all_files() {
+ void Client::update_character_data_after_load(std::shared_ptr<PSOBBCharacterFile> charfile) {
+   charfile->import_tethealla_material_usage(this->s->data->level_table(this->version()));
+ 
+-  Language lang = this->language();
++  // Android port: a client that is sent English text but runs Japanese-named data files (Ephinea's) keeps
++  // its own language in the character, since the client picks its text files by it.
++  Language lang = this->check_flag(Client::Flag::FORCE_ENGLISH_LANGUAGE_BB) ? Language::JAPANESE : this->language();
+   this->log.info_f("Overriding language fields in save files with {}", phosg::name_for_enum(lang));
+   charfile->inventory.language = lang;
+   charfile->guild_card.language = lang;
 diff --git a/src/CommonFileFormats.hh b/src/CommonFileFormats.hh
 index b60604a..072badc 100644
 --- a/src/CommonFileFormats.hh
@@ -248,3 +263,18 @@ index 5236d95..4f83193 100644
    }
  
    virtual std::pair<uint8_t, uint8_t> get_unknown_a2(size_t index) const {
+diff --git a/src/ReceiveCommands.cc b/src/ReceiveCommands.cc
+index 4dd968f..e5cbd2d 100644
+--- a/src/ReceiveCommands.cc
++++ b/src/ReceiveCommands.cc
+@@ -1457,7 +1457,9 @@ static asio::awaitable<void> on_93_BB(std::shared_ptr<Client> c, Channel::Messag
+     // Note: Tethealla PSOBB is actually Japanese PSOBB, but with most of the files replaced with English
+     // text/graphics/etc. For this reason, it still reports its language as Japanese, so we have to account for that
+     // manually here.
+-    if (version_string.starts_with("TethVer")) {
++    // Android port: the bundled server serves only the port, which runs Ephinea's data (English text in
++    // the Japanese-named files) and sends no version string, so it is treated like TethVer.
++    if (version_string.starts_with("TethVer") || !version_string.starts_with("Ver.")) {
+       c->log.info_f("Client is TethVer subtype; forcing English language");
+       c->set_flag(Client::Flag::FORCE_ENGLISH_LANGUAGE_BB);
+     }

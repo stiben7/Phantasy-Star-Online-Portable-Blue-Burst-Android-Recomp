@@ -621,10 +621,11 @@ static void dev_SetPaletteEntries(Cpu *c) {
 static void dev_GetPaletteEntries(Cpu *c) { DEV; if (ARG(1) < 256) memcpy(G + ARG(2), d->palette[ARG(1)], 1024); RET(S_OK); }
 static void dev_SetCurrentTexturePalette(Cpu *c) { DEV; d->cur_palette = (int)(ARG(1) & 255); RET(S_OK); }
 static void dev_GetCurrentTexturePalette(Cpu *c) { DEV; ST32(ARG(1), (uint32_t)d->cur_palette); RET(S_OK); }
-static void dev_DrawPrimitive(Cpu *c) { DEV; gl_draw(d, ARG(1), ARG(2), ARG(3)); RET(S_OK); }
-static void dev_DrawIndexedPrimitive(Cpu *c) { DEV; gl_draw_indexed(d, ARG(1), ARG(2), ARG(3), ARG(4), ARG(5)); RET(S_OK); }
-static void dev_DrawPrimitiveUP(Cpu *c) { DEV; gl_draw_up(d, ARG(1), ARG(2), ARG(3), ARG(4)); RET(S_OK); }
-static void dev_DrawIndexedPrimitiveUP(Cpu *c) { DEV; gl_draw_indexed_up(d, ARG(1), ARG(2), ARG(3), ARG(4), ARG(5), ARG(6), ARG(7), ARG(8)); RET(S_OK); }
+Cpu *draw_cpu;   // the caller of the current draw (PSO_DRAW_TRACE)
+static void dev_DrawPrimitive(Cpu *c) { DEV; draw_cpu = c; gl_draw(d, ARG(1), ARG(2), ARG(3)); RET(S_OK); }
+static void dev_DrawIndexedPrimitive(Cpu *c) { DEV; draw_cpu = c; gl_draw_indexed(d, ARG(1), ARG(2), ARG(3), ARG(4), ARG(5)); RET(S_OK); }
+static void dev_DrawPrimitiveUP(Cpu *c) { DEV; draw_cpu = c; gl_draw_up(d, ARG(1), ARG(2), ARG(3), ARG(4)); RET(S_OK); }
+static void dev_DrawIndexedPrimitiveUP(Cpu *c) { DEV; draw_cpu = c; gl_draw_indexed_up(d, ARG(1), ARG(2), ARG(3), ARG(4), ARG(5), ARG(6), ARG(7), ARG(8)); RET(S_OK); }
 static void dev_SetVertexShader(Cpu *c) { DEV; d->vshader = ARG(1); RET(S_OK); }
 static void dev_GetVertexShader(Cpu *c) { DEV; ST32(ARG(1), d->vshader); RET(S_OK); }
 static void dev_SetStreamSource(Cpu *c) {

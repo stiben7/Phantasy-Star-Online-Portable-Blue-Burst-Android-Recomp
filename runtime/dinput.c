@@ -275,7 +275,7 @@ void camera_follow_probe(Cpu *c) {
 // tilt added on top of it kept moving whenever the game re-adjusted. Instead the first push of the
 // stick takes over the vertical angle where it is (cam_hold, the sine of the view's forward y in
 // radians, i.e. its pitch) and the camera stays at the angle chosen; d3d8_gl.c tilts the drawn view
-// by whatever separates the game's angle from it. The recentre button (R1) and a new camera (area
+// by whatever separates the game's angle from it. The recentre button (L1) and a new camera (area
 // change) hand the angle back to the game.
 int cam_manual;
 float cam_hold, cam_hold_prev;   // chosen pitch now and at the previous tick (the drawn frames blend them)
@@ -299,9 +299,24 @@ void camera_frame(void) {
         const char *s = getenv("CAM_SPIN"); spin = s ? (float)atof(s) : 0;
     }
     cam_hold_prev = cam_hold;
+    {   // PSO_CAM_TRACE=1: one line per tick with the camera's state, for diagnosing camera motion
+        static int trace = -1;
+        if (trace < 0) { const char *s = getenv("PSO_CAM_TRACE"); trace = s && atoi(s); }
+        uint32_t cm = LD32(0xa48a54);
+        if (trace && cm && LD32(cm) == 0xafc590u) {
+            uint32_t o = cm + 0x1e0;
+            const float *e = (const float *)(G + cm + 0x178), *t = (const float *)(G + cm + 0x184);
+            fprintf(stderr, "[camtrace] st %u fl %x tgt %04x behind %04x yaw %04x ease %04x eye %.1f %.1f %.1f at %.1f %.1f %.1f "
+                    "fy %.3f man %d hold %.3f rs %.2f %.2f btn %x\n",
+                    LD32(o + 0xf8), LD32(o + 0xfc), LD32(o + 0x30) & 0xFFFF, LD32(o + 0x10c) & 0xFFFF,
+                    LD32(cm + 0x194) & 0xFFFF, LD32(cm + 0x210) & 0xFFFF, e[0], e[1], e[2], t[0], t[1], t[2],
+                    ((const float *)(G + 0xacbf80))[6], cam_manual, cam_hold, di_pad_axis[3], di_pad_axis[4],
+                    di_pad_buttons);
+        }
+    }
     {
         uint32_t cm = LD32(0xa48a54);
-        if (cm != last_cam || ((di_pad_buttons | di_pad_latch) & (1u << 5))) cam_manual = 0;   // new camera, or recentre (R1)
+        if (cm != last_cam || ((di_pad_buttons | di_pad_latch) & (1u << 5))) cam_manual = 0;   // new camera, or the recentre button (pad index 5: the game's L, the controller's L1)
         last_cam = cm;
     }
     if (di_pad_acquired) {   // right stick up/down: tilt, within limits

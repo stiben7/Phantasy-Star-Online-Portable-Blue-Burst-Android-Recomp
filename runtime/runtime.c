@@ -174,6 +174,15 @@ int guest_load_pe(const char *path) {
     return 0;
 }
 
+// Host functions the port gives guest addresses to (for function pointers the port stores into the
+// game's tables); like imports, the range is never mapped, calls to it run the host function.
+void (*port_fns[PORT_FN_MAX])(Cpu *c);
+uint32_t port_fn_addr(void (*fn)(Cpu *c)) {
+    for (uint32_t i = 0; i < PORT_FN_MAX; i++)
+        if (!port_fns[i] || port_fns[i] == fn) { port_fns[i] = fn; return PORT_FN_BASE + 16 * i; }
+    fprintf(stderr, "port_fn_addr: table full\n"); abort();
+}
+
 static int table_size(void) { static int n = -1; if (n < 0) for (n = 0; recomp_table[n].fn; n++); return n; }
 
 void guest_call(Cpu *c, uint32_t t) {
@@ -184,6 +193,9 @@ void guest_call(Cpu *c, uint32_t t) {
         if (recomp_table[m].addr < t) lo = m + 1; else hi = m - 1;
     }
     if (t >= IMPORT_BASE && t < IMPORT_BASE + 16u * (uint32_t)nimports && !(t & 15)) { call_import(c, (t - IMPORT_BASE) / 16); return; }
+    if (t >= PORT_FN_BASE && t < PORT_FN_BASE + 16u * PORT_FN_MAX && !(t & 15) && port_fns[(t - PORT_FN_BASE) / 16]) {
+        port_fns[(t - PORT_FN_BASE) / 16](c); return;
+    }
     if (seh_try_resume(c, t)) return;                       // longjmps; returns only if not a resume point
     // MSVC exception-handler thunks (mov eax, FuncInfo ; jmp __CxxFrameHandler) sit in a data section,
     // outside the recompiled .text: execute those two instructions.

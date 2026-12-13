@@ -243,11 +243,14 @@ static void pad_pov(void) {
     static const int ang[3][3] = {{31500, 0, 4500}, {27000, -1, 9000}, {22500, 18000, 13500}};   // [y+1][x+1]
     di_pad_pov = ang[y + 1][x + 1];
 }
+// DirectInput button numbers, ordered for the game's default pad layout (from the server's system
+// file): confirm is index 0 and cancel index 2, so B is 2 and X is 1; the game's L (camera
+// recentre) is index 5 and R index 4, and its Start is index 6 and Select 7.
 static int pad_button_of(int ak) {
     switch (ak) {
-    case AKEYCODE_BUTTON_A: return 0; case AKEYCODE_BUTTON_B: return 1; case AKEYCODE_BUTTON_X: return 2;
-    case AKEYCODE_BUTTON_Y: return 3; case AKEYCODE_BUTTON_L1: return 4; case AKEYCODE_BUTTON_R1: return 5;
-    case AKEYCODE_BUTTON_SELECT: case AKEYCODE_BACK: return 6; case AKEYCODE_BUTTON_START: return 7;
+    case AKEYCODE_BUTTON_A: return 0; case AKEYCODE_BUTTON_B: return 2; case AKEYCODE_BUTTON_X: return 1;
+    case AKEYCODE_BUTTON_Y: return 3; case AKEYCODE_BUTTON_L1: return 5; case AKEYCODE_BUTTON_R1: return 4;
+    case AKEYCODE_BUTTON_SELECT: case AKEYCODE_BACK: return 7; case AKEYCODE_BUTTON_START: return 6;
     case AKEYCODE_BUTTON_THUMBR: return 9; case AKEYCODE_BUTTON_L2: return 10; case AKEYCODE_BUTTON_R2: return 11;
     default: return -1;
     }

@@ -127,6 +127,8 @@ static inline double fround_rc(struct Cpu *c, double d) {
 
 // Calls and jumps to guest addresses the generator could not bind statically.
 void guest_call(Cpu *c, uint32_t target);
+enum { PORT_FN_BASE = 0xFD000000u, PORT_FN_MAX = 16 };
+uint32_t port_fn_addr(void (*fn)(Cpu *c));   /* a guest address whose calls run fn */
 void guest_unsupported(uint32_t fn, const char *why);
 #define CALL_GUEST(t) guest_call(c, (t))
 #define JUMP_GUEST(t) guest_call(c, (t))

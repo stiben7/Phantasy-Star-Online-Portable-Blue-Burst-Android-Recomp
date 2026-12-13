@@ -84,8 +84,8 @@ same decoder Ghidra uses, and the generated C is identical to what the Ghidra ro
 ## Building
 
 ```sh
-git clone https://github.com/stiben7/PSOBB-Android-Recomp
-cd PSOBB-Android-Recomp
+git clone https://github.com/stiben7/Phantasy-Star-Online-Portable-Blue-Burst-Android-Recomp
+cd Phantasy-Star-Online-Portable-Blue-Burst-Android-Recomp
 ./make_apk.sh "C:/Games/EphineaPSO/PsoBB.exe"
 ```
 

@@ -249,9 +249,9 @@ static void pad_pov(void) {
 static int pad_button_of(int ak) {
     switch (ak) {
     case AKEYCODE_BUTTON_A: return 0; case AKEYCODE_BUTTON_B: return 2; case AKEYCODE_BUTTON_X: return 1;
-    case AKEYCODE_BUTTON_Y: return 3; case AKEYCODE_BUTTON_L1: return 5; case AKEYCODE_BUTTON_R1: return 4;
-    case AKEYCODE_BUTTON_SELECT: case AKEYCODE_BACK: return 7; case AKEYCODE_BUTTON_START: return 6;
-    case AKEYCODE_BUTTON_THUMBR: return 9; case AKEYCODE_BUTTON_L2: return 10; case AKEYCODE_BUTTON_R2: return 11;
+    case AKEYCODE_BUTTON_Y: return 3; case AKEYCODE_BUTTON_L1: return 5; case AKEYCODE_BUTTON_R1: return 7;
+    case AKEYCODE_BUTTON_SELECT: case AKEYCODE_BACK: return 8; case AKEYCODE_BUTTON_START: return 9;
+    case AKEYCODE_BUTTON_THUMBL: return 4; case AKEYCODE_BUTTON_THUMBR: return 6; case AKEYCODE_BUTTON_L2: return 10; case AKEYCODE_BUTTON_R2: return 11;
     default: return -1;
     }
 }
@@ -277,7 +277,6 @@ static int32_t on_input(struct android_app *app, AInputEvent *e) {
         if (AKeyEvent_getRepeatCount(e) > 0 && a == AKEY_EVENT_ACTION_DOWN) return 1;
         int ak = AKeyEvent_getKeyCode(e);
         if (ak == AKEYCODE_VOLUME_UP || ak == AKEYCODE_VOLUME_DOWN) return 0;
-        if (ak == AKEYCODE_BUTTON_THUMBL) { if (a == AKEY_EVENT_ACTION_DOWN) toggle_keyboard(); return 1; }
         int down = a == AKEY_EVENT_ACTION_DOWN, ch = 0;
         int is_pad = (src & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD || (src & AINPUT_SOURCE_DPAD) == AINPUT_SOURCE_DPAD;
         if (is_pad && pad_key(ak, down)) return 1;

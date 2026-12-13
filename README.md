@@ -45,7 +45,7 @@ their anti-cheat.
 - **Analog camera** on the right stick: turn left and right, and tilt over or under your character, holding the angle
   you chose. It stops the moment you let go. This is the port's take on Ephinea's "Analog Camera Control". The game's
   auto camera can be switched back on.
-- Touch works as the mouse. The soft keyboard opens by itself for text fields; L3 or a two-finger tap toggles it.
+- Touch works as the mouse. The soft keyboard opens by itself for text fields; a two-finger tap toggles it.
   Hardware keyboards work too.
 - Key and button mapping can be changed (`files/game/keymap.txt`).
 

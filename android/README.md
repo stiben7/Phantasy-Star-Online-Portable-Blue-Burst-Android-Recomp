@@ -8,9 +8,9 @@ Log: `adb logcat -s psobb` or `files/log.txt`.
 
 Controls: the controller is a DirectInput gamepad to the game (what x360ce-style wrappers do on
 PC), so movement is analog and the game's own pad settings apply. It reports X/Y = left stick,
-Rx/Ry = right stick, Z = triggers, a POV hat = d-pad, and buttons 0-11 = A X B Y R1 L1 Start
-Select L3 R3 L2 R2 (in that order so the game's default layout gives B = cancel, L1 = camera
-recentre) (L3 is kept for the soft keyboard). The right stick turns the camera (the port's
+Rx/Ry = right stick, Z = triggers, a POV hat = d-pad, and buttons 0-11 = A X B Y L3 L1 R3 R1
+Select Start L2 R2 (in that order so the game's default layout gives B = cancel, L1 = camera
+recentre, Start = the game's menu). The right stick turns the camera (the port's
 version of Ephinea's "Analog Camera Control"; `PSO_CAM_INVERT=1` reverses it); the game's own
 recentre button still works. `PSO_PAD=0` turns this off; the pad then
 types keys instead (A = Enter, B = Escape, X/Y/R1 = Z/X/C, L1 = Ctrl, R2 = Shift, L2 = Space,
@@ -48,8 +48,8 @@ turns this off.
 
 The soft keyboard opens by itself while a game text field is being edited (select the field and press A)
 and closes when the field is confirmed (keyboard's done key / Enter) or left. The lobby chat bar does
-not open it (it is always live): open the keyboard for chat with L3 or a two-finger tap. The picture moves above the
-keyboard while it is open. Left-stick click (L3) or a two-finger tap toggles it by hand;
+not open it (it is always live): open the keyboard for chat with a two-finger tap. The picture moves above the
+keyboard while it is open. A two-finger tap toggles it by hand;
 `PSO_AUTO_KEYBOARD=0` turns the automatic behaviour off. Hardware keyboards work too.
 
 Soft keyboards deliver text through an InputConnection, which a bare NativeActivity lacks, so the app's

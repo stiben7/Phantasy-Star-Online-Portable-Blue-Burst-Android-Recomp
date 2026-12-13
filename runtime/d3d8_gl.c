@@ -619,6 +619,7 @@ static int tilt_fixed;          // while replaying: tilt_dist below is the recor
 static float tilt_dist;
 static float replay_t = 1;      // blend position of the frame being drawn
 static void interp_flush(Device *d);
+static int hud_dump_on(void); static int rec_immediate(void);
 static float main_view_dist(const float *v) {   // -distance to the camera's target if v is the main view (else 0)
     if (!cam_manual) return 0;
     const float *main_view = (const float *)(G + 0xacbf80);
@@ -666,6 +667,12 @@ static int bind_state(Device *d, uint32_t fvf) {
     int rhw = (fvf & FVF_POSMASK) == FVF_XYZRHW;
     int vx = (int)d->vp.x, vy = (int)d->vp.y, vw = (int)d->vp.w, vh = (int)d->vp.h, vfull;
     map_rect(d, &vx, &vy, &vw, &vh, &vfull);
+    if (!vfull && !rhw && cur_anchor && on_screen(d)) vx += (int)lroundf((float)cur_anchor * scr_ox);   // a HUD window's 3D
+    if (!vfull && on_screen(d) && hud_dump_on() && d->frame % 300 < 2) {
+        static int n; static unsigned fr; if (d->frame / 300 != fr) { fr = d->frame / 300; n = 0; }
+        if (n++ < 12) fprintf(stderr, "[huddump] small vp %d %d %d %d -> %d %d %d %d rhw %d immediate %d frame %u\n", (int)d->vp.x, (int)d->vp.y,
+            (int)d->vp.w, (int)d->vp.h, vx, vy, vw, vh, rhw, rec_immediate(), d->frame);
+    }
     glViewport(vx, vy, vw, vh);
     float xs = 1;
     if (vfull && on_screen(d) && !(rhw && cur_stretch)) xs = ((float)vir_w / (float)vir_h) / ((float)scr_w / (float)scr_h);
@@ -734,7 +741,7 @@ static int bind_state(Device *d, uint32_t fvf) {
 
     // uniforms
     float tv[16];
-    const float *view = tilted_view(d->transforms[2], tv);
+    const float *view = vfull ? tilted_view(d->transforms[2], tv) : d->transforms[2];   // not the minimap's camera
     if (!rhw) {
         glUniformMatrix4fv(p->u_world, 4, GL_FALSE, d->transforms[256]);
         glUniformMatrix4fv(p->u_view, 1, GL_FALSE, view);
@@ -999,6 +1006,7 @@ static void x_clear(Device *d, uint32_t count, const int32_t *rects, uint32_t fl
         if (x1 <= x0 || y1 <= y0) continue;
         int cx = x0, cy = y0, cw = x1 - x0, ch = y1 - y0, cfull;
         map_rect(d, &cx, &cy, &cw, &ch, &cfull);
+        if (!cfull && cur_anchor && on_screen(d)) cx += (int)lroundf((float)cur_anchor * scr_ox);   // a HUD window's own clear
         glScissor(cx, cy, cw, ch);
         glClear(m);
     }
@@ -1191,6 +1199,7 @@ static int interp_frames(void) {
     return interp_k;
 }
 int gl_interp_get(void) { return gl_interp_want ? gl_interp_want : interp_frames(); }
+static int rec_immediate(void) { return rf[rcur].immediate; }
 static int rec_active(void) { return (interp_frames() > 1 || gl_hud_wide) && !rf[rcur].immediate; }
 
 // ---- widescreen HUD
@@ -1202,7 +1211,14 @@ static int rec_active(void) { return (interp_frames() > 1 || gl_hud_wide) && !rf
 static int draw_trace_on(void);
 static int hud_box(Device *d, const RFrame *f, const RCmd *c, float *b) {
     const RState *s = &f->st[c->state];
-    if ((s->vshader & FVF_POSMASK) != FVF_XYZRHW || s->rt != d->backbuffer || !is_screen(d, s->rt)) return 0;
+    if (s->rt != d->backbuffer || !is_screen(d, s->rt) || c->type > RC_CLEAR || (c->type == RC_CLEAR && c->vlen)) return 0;
+    if (c->type == RC_CLEAR || (s->vshader & FVF_POSMASK) != FVF_XYZRHW) {   // (and the clear of that window's depth before it)
+        // 3D drawn into a window of its own (the minimap's map, in a 128x128 viewport) is a piece of the
+        // HUD as big as that window, so it moves with the frame drawn around it
+        if (s->vp.x == 0 && s->vp.y == 0 && s->vp.w == (uint32_t)vir_w && s->vp.h == (uint32_t)vir_h) return 0;
+        b[0] = (float)s->vp.x; b[1] = (float)s->vp.y; b[2] = (float)(s->vp.x + s->vp.w); b[3] = (float)(s->vp.y + s->vp.h);
+        return 1;
+    }
     const uint8_t *base; uint32_t stride, first = 0, n;
     if (c->type == RC_DRAW_UP || c->type == RC_DRAW_IDX_UP) {
         stride = c->type == RC_DRAW_UP ? c->a[3] : c->a[5];
@@ -1238,7 +1254,27 @@ static void hud_dump(Device *d, const RFrame *f) {
     fprintf(stderr, "[huddump] frame %d: %d draws\n", frame, f->ncmd);
     for (int i = 0; i < f->ncmd; i++) {
         const RCmd *c = &f->cmd[i]; const RState *s = &f->st[c->state];
-        if ((s->vshader & FVF_POSMASK) == FVF_XYZRHW || !is_screen(d, s->rt)) continue;
+        if (!is_screen(d, s->rt)) {
+            fprintf(stderr, "[huddump] %d offscreen rt %p %ux%u type %d rhw %d vp %d %d %d %d\n", i, (void *)s->rt, s->rt ? s->rt->width : 0,
+                    s->rt ? s->rt->height : 0, c->type, (s->vshader & FVF_POSMASK) == FVF_XYZRHW, (int)s->vp.x, (int)s->vp.y, (int)s->vp.w, (int)s->vp.h);
+            continue;
+        }
+        if ((s->vshader & FVF_POSMASK) == FVF_XYZRHW) {
+            float hb[4];
+            if (hud_box(d, f, c, hb))
+                fprintf(stderr, "[huddump] %d 2d type %d box %.0f %.0f %.0f %.0f tex %p rt? %d anchor %d blend %u/%u/%u\n", i, c->type, hb[0], hb[1], hb[2], hb[3],
+                        (void *)s->tex[0], s->tex[0] && (s->tex[0]->usage & 1), c->anchor, s->rs[27], s->rs[19], s->rs[20]);
+            else {
+                float v0[4] = {0}; uint32_t st = 0, nv = 0;
+                if (c->type == RC_DRAW_UP || c->type == RC_DRAW_IDX_UP) {
+                    st = c->type == RC_DRAW_UP ? c->a[3] : c->a[5]; nv = st ? (uint32_t)(c->vlen / st) : 0;
+                    if (nv) memcpy(v0, f->data + c->voff, 16);
+                }
+                fprintf(stderr, "[huddump] %d 2d-nobox type %d prim %u cnt %u stride %u nv %u v0 %g %g %g %g stream %p rt %d tex %p\n", i, c->type, c->a[0], c->a[1],
+                        st, nv, v0[0], v0[1], v0[2], v0[3], (void *)s->stream0, s->rt == d->backbuffer, (void *)s->tex[0]);
+            }
+            continue;
+        }
         const float *p = s->proj;
         int ortho = p[3] == 0 && p[7] == 0 && p[11] == 0 && p[15] == 1;
         const uint8_t *base = NULL; uint32_t stride = 0, first = 0, n = 0;
@@ -1262,8 +1298,19 @@ static void hud_dump(Device *d, const RFrame *f) {
             float sx = s->vp.x + (o[0] / o[3] + 1) * 0.5f * s->vp.w, sy = s->vp.y + (1 - o[1] / o[3]) * 0.5f * s->vp.h;
             if (sx < b[0]) b[0] = sx; if (sy < b[1]) b[1] = sy; if (sx > b[2]) b[2] = sx; if (sy > b[3]) b[3] = sy;
         }
-        fprintf(stderr, "[huddump] %d type %d vp %d %d %d %d ortho %d n %u box %.0f %.0f %.0f %.0f z %d\n", i, c->type,
-                (int)s->vp.x, (int)s->vp.y, (int)s->vp.w, (int)s->vp.h, ortho, n, b[0], b[1], b[2], b[3], (int)s->rs[7]);
+        if (b[0] > 1e20f && n) {
+            static int shown;
+            if (shown++ < 3) {
+                float q[3]; memcpy(q, base + (size_t)first * stride, 12);
+                fprintf(stderr, "[huddump] %d nowhere: v0 %g %g %g\n", i, q[0], q[1], q[2]);
+                for (int r = 0; r < 4; r++) fprintf(stderr, "[huddump]   W %g %g %g %g | V %g %g %g %g | P %g %g %g %g\n",
+                    s->world[0][r*4], s->world[0][r*4+1], s->world[0][r*4+2], s->world[0][r*4+3], s->view[r*4], s->view[r*4+1], s->view[r*4+2], s->view[r*4+3],
+                    p[r*4], p[r*4+1], p[r*4+2], p[r*4+3]);
+            }
+        }
+        fprintf(stderr, "[huddump] %d type %d vp %d %d %d %d ortho %d n %u box %.0f %.0f %.0f %.0f z %d P %g %g %g %g %g %g tex %p\n", i, c->type,
+                (int)s->vp.x, (int)s->vp.y, (int)s->vp.w, (int)s->vp.h, ortho, n, b[0], b[1], b[2], b[3], (int)s->rs[7],
+                p[0], p[5], p[8], p[9], p[12], p[13], (void *)s->tex[0]);
     }
 }
 static int uf_find(int *p, int i) { while (p[i] != i) { p[i] = p[p[i]]; i = p[i]; } return i; }
@@ -1377,6 +1424,15 @@ static void hud_groups(Device *d, RFrame *f) {
         left += f->cmd[idx[i]].anchor < 0;
     }
     REMEMBER_EDGE_PIECES();
+    if (hud_dump_on() && d->frame % 300 == 0) {
+        static unsigned last; if (d->frame != last) { last = d->frame;
+        for (int i = 0; i < f->ncmd; i++) {
+            const RCmd *c = &f->cmd[i]; const RState *st = &f->st[c->state];
+            if (st->vp.x == 480 && st->vp.y == 64 || (c->type == RC_CLEAR && st->rt == d->backbuffer))
+                fprintf(stderr, "[huddump] radar cmd %d type %d vlen %u flags %x anchor %d z %u zfunc %u vp %u %u %u %u\n", i, c->type, c->vlen, c->type == RC_CLEAR ? c->a[2] : 0,
+                        c->anchor, st->rs[7], st->rs[23], st->vp.x, st->vp.y, st->vp.w, st->vp.h);
+        } }
+    }
     // PSO_HUD_DUMP: when the status panel (the piece at the top-left corner) leaves the left edge, list
     // the pieces of the window it joined (which draw pulled it into the middle).
     static int last_panel, logs;
@@ -1629,6 +1685,7 @@ static void replay(Device *d, RFrame *f, RFrame *prev, float t) {
 static void interp_flush(Device *d) {   // draw what was recorded now; the rest of this tick draws directly
     RFrame *f = &rf[rcur];
     if (!rec_active()) return;
+    if (hud_dump_on() && d->frame % 300 < 2) { static int n; static unsigned fr; if (d->frame / 300 != fr) { fr = d->frame / 300; n = 0; } if (n++ < 6) fprintf(stderr, "[huddump] early flush at draw %d, frame %u\n", f->ncmd, d->frame); }
     hud_groups(d, f);
     replay(d, f, NULL, 1);
     f->immediate = 1;

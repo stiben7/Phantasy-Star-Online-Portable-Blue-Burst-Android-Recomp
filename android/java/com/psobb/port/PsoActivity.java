@@ -22,12 +22,18 @@ public class PsoActivity extends NativeActivity {
     static native void nativeText(String s);
     static native void nativeKey(int keycode, boolean down);
     static native void nativeImeHeight(int px);
+    static native void nativeSetting(String key, float value);
+    static native float nativeGetSetting(String key);
+
+    private SettingsOverlay overlay;
 
     private TextSink sink;
     private boolean shown;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        overlay = new SettingsOverlay(this);
+        overlay.pushSaved();
         sink = new TextSink(this);
         addContentView(sink, new ViewGroup.LayoutParams(1, 1));
         getWindow().getDecorView().setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
@@ -38,6 +44,16 @@ public class PsoActivity extends NativeActivity {
                 return v.onApplyWindowInsets(in);
             }
         });
+    }
+
+    @Override public void onWindowFocusChanged(boolean focus) {
+        super.onWindowFocusChanged(focus);
+        if (focus) overlay.showGear();
+    }
+
+    // called from native code (any thread): Select + Start
+    public void openSettings() {
+        runOnUiThread(new Runnable() { @Override public void run() { overlay.openPanel(); } });
     }
 
     // called from native code (any thread): the game opened / closed a text field

@@ -26,6 +26,13 @@ static EGLContext ctx = EGL_NO_CONTEXT;
 static EGLConfig cfg;
 static int surf_w, surf_h;
 static unsigned stream_vbo, stream_ibo, vao;
+// Anisotropic texture filtering (settings overlay): 1 = off, else 2..16, capped at what the GPU allows.
+#ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
+#define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
+#define GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT 0x84FF
+#endif
+volatile int gl_aniso = 1;
+static float aniso_max;
 #define STREAM_PARTS 3
 #define STREAM_VB_PART (24u << 20)
 #define STREAM_IB_PART (4u << 20)
@@ -48,7 +55,8 @@ int gl_bb_w = 640, gl_bb_h = 480;
 // 2D, except 2D quads that span the full virtual width, which stretch to the edges.
 int gl_target_w, gl_target_h;
 int gl_ime_h;                    // soft keyboard height: the picture moves above it   // set by the platform layer (window size); 0 = no scaling
-static int scr_w, scr_h, vir_w, vir_h, cur_stretch;
+static int scr_w, scr_h, vir_w, vir_h, cur_stretch, cur_anchor;
+volatile int gl_hud_wide = 1;   // settings overlay: move the top-left status panel to the screen edge
 static float scr_s = 1, scr_ox;
 static Surface *scr_bb;
 static int is_screen(Device *d, Surface *s) {
@@ -318,6 +326,8 @@ int gl_init(Device *d) {
         switch_window();
         glGenBuffers(1, &stream_vbo); glGenBuffers(1, &stream_ibo);
         glGenVertexArrays(1, &vao); glBindVertexArray(vao);
+        if (strstr((const char *)glGetString(GL_EXTENSIONS), "texture_filter_anisotropic")) glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &aniso_max);
+        fprintf(stderr, "[gl] anisotropic filtering up to %.0fx\n", aniso_max);
     }
     return 0;
 }
@@ -335,7 +345,7 @@ typedef struct {
 typedef struct {
     ShaderKey key;
     unsigned prog;
-    int u_xs;
+    int u_xs, u_xoff;
     int u_world, u_view, u_proj, u_texm, u_vp, u_mat, u_ambient, u_ldiff, u_lspec, u_lamb, u_lpos, u_ldir, u_latt, u_lspot,
         u_fog, u_fogcolor, u_tfactor, u_aref, u_psize, u_tex[8];
 } Program;
@@ -432,7 +442,7 @@ static void gen_shaders(const ShaderKey *k, Str *vs, Str *fs) {
     sp(vs, "uniform mat4 u_world[4]; uniform mat4 u_view; uniform mat4 u_proj; uniform mat4 u_texm[8];\n"
            "uniform vec4 u_vp; uniform vec4 u_mat[4]; uniform float u_psize; uniform vec4 u_ambient;\n"
            "uniform vec4 u_ldiff[8]; uniform vec4 u_lspec[8]; uniform vec4 u_lamb[8]; uniform vec3 u_lpos[8]; uniform vec3 u_ldir[8];\n"
-           "uniform vec4 u_latt[8]; uniform vec4 u_lspot[8]; uniform vec4 u_fog; uniform float u_xs;\n"
+           "uniform vec4 u_latt[8]; uniform vec4 u_lspot[8]; uniform vec4 u_fog; uniform float u_xs; uniform float u_xoff;\n"
            "out vec4 v_diff; out vec4 v_spec; out float v_fog;\n");
     for (int s = 0; s < k->nstages; s++) sp(vs, "out vec4 v_tc%d;\n", s);
     sp(vs, "void main() {\n");
@@ -440,7 +450,7 @@ static void gen_shaders(const ShaderKey *k, Str *vs, Str *fs) {
     sp(vs, "  vec3 P = vec3(0.0); vec3 N = vec3(0.0);\n");
     if (k->rhw) {
         sp(vs, "  float w = a_pos.w > 0.0 ? 1.0 / a_pos.w : 1.0;\n"
-               "  vec2 ndc = (a_pos.xy - u_vp.xy) / u_vp.zw * 2.0 - 1.0;\n  ndc.x *= u_xs;\n"
+               "  vec2 ndc = (a_pos.xy - u_vp.xy) / u_vp.zw * 2.0 - 1.0;\n  ndc.x = ndc.x * u_xs + u_xoff;\n"
                "  gl_Position = vec4(ndc * w, (a_pos.z * 2.0 - 1.0) * w, w);\n"
                "  P = vec3(0.0, 0.0, w);\n");
     } else {
@@ -567,7 +577,7 @@ static Program *get_program(const ShaderKey *k) {
     free(vs.s); free(fs.s);
 #define U(n) p->n = glGetUniformLocation(p->prog, #n)
     U(u_world); U(u_view); U(u_proj); U(u_texm); U(u_vp); U(u_mat); U(u_ambient); U(u_ldiff); U(u_lspec); U(u_lamb);
-    U(u_lpos); U(u_ldir); U(u_latt); U(u_lspot); U(u_fog); U(u_fogcolor); U(u_tfactor); U(u_aref); U(u_psize); U(u_xs);
+    U(u_lpos); U(u_ldir); U(u_latt); U(u_lspot); U(u_fog); U(u_fogcolor); U(u_tfactor); U(u_aref); U(u_psize); U(u_xs); U(u_xoff);
     glUseProgram(p->prog);
     for (int s = 0; s < 8; s++) {
         char n[16]; snprintf(n, sizeof n, "u_tex%d", s);
@@ -730,6 +740,7 @@ static int bind_state(Device *d, uint32_t fvf) {
     glUniform1f(p->u_aref, (float)(rs[24] & 255));
     glUniform1f(p->u_psize, (f32u(rs[154]) > 0 ? f32u(rs[154]) : 1.0f) * (on_screen(d) ? scr_s : 1.0f));
     glUniform1f(p->u_xs, xs);
+    glUniform1f(p->u_xoff, rhw && cur_anchor && xs < 1 ? (float)cur_anchor * (1 - xs) : 0.0f);
     if (k.lighting) {
         float mat[16] = {0};
         memcpy(mat, d->mat.diffuse, 16); memcpy(mat + 4, d->mat.ambient, 16); memcpy(mat + 8, d->mat.specular, 16); memcpy(mat + 12, d->mat.emissive, 16);
@@ -770,6 +781,8 @@ static int bind_state(Device *d, uint32_t fvf) {
         glTexParameteri(target, GL_TEXTURE_MIN_FILTER, mip == 0 ? (min_lin ? GL_LINEAR : GL_NEAREST)
                         : mip == 1 ? (min_lin ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST)
                                    : (min_lin ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR));
+        if (aniso_max > 1) glTexParameterf(target, GL_TEXTURE_MAX_ANISOTROPY_EXT,
+                                           min_lin && gl_aniso > 1 ? (gl_aniso < aniso_max ? (float)gl_aniso : aniso_max) : 1.0f);
     }
     glActiveTexture(GL_TEXTURE0);
     draws_this_frame++;
@@ -832,6 +845,7 @@ static void bind_buffer(GLenum target, Resource *r) {
 }
 
 // Does this pre-transformed draw span the whole virtual width (backgrounds, fades)? Then stretch it.
+// (Moving 2D windows to the screen edges is decided per frame: hud_groups.)
 static void rhw_span(Device *d, const uint8_t *base, uint32_t stride, uint32_t first, uint32_t n) {
     cur_stretch = 0;
     if ((d->vshader & FVF_POSMASK) != FVF_XYZRHW || !on_screen(d) || !stride || n > 65536) return;
@@ -1147,6 +1161,7 @@ typedef struct {
     uint32_t state;
     uint64_t key;
     int match;
+    int8_t anchor;   // widescreen HUD: -1 = drawn against the left screen edge, +1 the right, 0 centred
 } RCmd;
 typedef struct {
     RCmd *cmd; int ncmd, capcmd;
@@ -1156,13 +1171,76 @@ typedef struct {
 } RFrame;
 static RFrame rf[2];
 static int rcur, interp_k = -1;
+volatile int gl_interp_want;   // a new frames-per-tick from the settings overlay, applied between ticks
 
 static int interp_frames(void) {
     if (interp_k < 0) { const char *e = getenv("PSO_INTERP"); interp_k = e ? atoi(e) : 2; if (interp_k < 1) interp_k = 1; if (interp_k > 8) interp_k = 8;
         fprintf(stderr, "[gl] %d frames shown per game tick\n", interp_k); }
     return interp_k;
 }
-static int rec_active(void) { return interp_frames() > 1 && !rf[rcur].immediate; }
+int gl_interp_get(void) { return gl_interp_want ? gl_interp_want : interp_frames(); }
+static int rec_active(void) { return (interp_frames() > 1 || gl_hud_wide) && !rf[rcur].immediate; }
+
+// ---- widescreen HUD
+// The game lays its 2D out in a 4:3 area, which is drawn centred on the wide screen. With the
+// whole frame recorded, its 2D draws are grouped into windows (pieces that overlap or touch, so a
+// menu's frame, text and highlight stay one group); a window lying wholly in the left part of the
+// 4:3 area is drawn against the left screen edge, one wholly in the right part against the right
+// edge, and anything spanning the middle stays where it is. Nothing gets split from its window.
+static int hud_box(Device *d, const RFrame *f, const RCmd *c, float *b) {
+    const RState *s = &f->st[c->state];
+    if ((s->vshader & FVF_POSMASK) != FVF_XYZRHW || s->rt != d->backbuffer || !is_screen(d, s->rt)) return 0;
+    const uint8_t *base; uint32_t stride, first = 0, n;
+    if (c->type == RC_DRAW_UP || c->type == RC_DRAW_IDX_UP) {
+        stride = c->type == RC_DRAW_UP ? c->a[3] : c->a[5];
+        base = f->data + c->voff; n = stride ? (uint32_t)(c->vlen / stride) : 0;
+    } else if (c->type == RC_DRAW || c->type == RC_DRAW_IDX) {
+        if (!s->stream0) return 0;
+        stride = s->stride0 ? s->stride0 : fvf_stride(s->vshader);
+        base = G + s->stream0->mem;
+        if (c->type == RC_DRAW) { first = c->a[1]; n = prim_verts(c->a[0], c->a[2]); }
+        else { first = s->base_vertex + c->a[1]; n = c->a[2]; }
+        if (stride && (size_t)(first + n) * stride > s->stream0->size) return 0;
+    } else return 0;
+    if (!n || stride < 8 || n > 65536) return 0;
+    b[0] = b[1] = 1e30f; b[2] = b[3] = -1e30f;
+    for (uint32_t i = 0; i < n; i++) {
+        float xy[2]; memcpy(xy, base + (size_t)(first + i) * stride, 8);
+        if (xy[0] < b[0]) b[0] = xy[0];
+        if (xy[1] < b[1]) b[1] = xy[1];
+        if (xy[0] > b[2]) b[2] = xy[0];
+        if (xy[1] > b[3]) b[3] = xy[1];
+    }
+    return !(b[0] <= 1.0f && b[2] >= (float)vir_w - 1.0f);   // full-width backgrounds stretch instead
+}
+static int uf_find(int *p, int i) { while (p[i] != i) { p[i] = p[p[i]]; i = p[i]; } return i; }
+static void hud_groups(Device *d, RFrame *f) {
+    for (int i = 0; i < f->ncmd; i++) f->cmd[i].anchor = 0;
+    if (!gl_hud_wide || scr_w * vir_h <= vir_w * scr_h) return;   // the screen is no wider than the game
+    static int *idx, *par, cap; static float (*box)[4];
+    if (f->ncmd > cap) { cap = f->ncmd * 2; idx = realloc(idx, cap * sizeof *idx); par = realloc(par, cap * sizeof *par); box = realloc(box, cap * sizeof *box); }
+    int n = 0;
+    for (int i = 0; i < f->ncmd; i++) if (hud_box(d, f, &f->cmd[i], box[n])) { idx[n] = i; par[n] = n; n++; }
+    const float pad = 2.0f;
+    for (int i = 0; i < n; i++)
+        for (int j = i + 1; j < n; j++)
+            if (box[i][0] <= box[j][2] + pad && box[j][0] <= box[i][2] + pad && box[i][1] <= box[j][3] + pad && box[j][1] <= box[i][3] + pad) {
+                int a = uf_find(par, i), b = uf_find(par, j);
+                if (a != b) par[a] = b;
+            }
+    static float (*gb)[4]; static int gcap;
+    if (n > gcap) { gcap = n * 2; gb = realloc(gb, gcap * sizeof *gb); }
+    for (int i = 0; i < n; i++) { gb[i][0] = gb[i][1] = 1e30f; gb[i][2] = gb[i][3] = -1e30f; }
+    for (int i = 0; i < n; i++) {
+        float *g = gb[uf_find(par, i)];
+        if (box[i][0] < g[0]) g[0] = box[i][0];
+        if (box[i][2] > g[2]) g[2] = box[i][2];
+    }
+    for (int i = 0; i < n; i++) {
+        float *g = gb[uf_find(par, i)];
+        f->cmd[idx[i]].anchor = g[2] <= (float)vir_w * 0.45f ? -1 : g[0] >= (float)vir_w * 0.55f ? 1 : 0;
+    }
+}
 
 static void st_fill(Device *d, RState *s) {
     memset(s, 0, sizeof *s);
@@ -1352,6 +1430,7 @@ static void replay(Device *d, RFrame *f, RFrame *prev, float t) {
             const uint8_t *bv = blend_verts(f, c, prev, p, t, rhw);
             if (bv) vd = bv;
         }
+        cur_anchor = c->anchor;
         switch (c->type) {
         case RC_DRAW: x_draw(d, c->a[0], c->a[1], c->a[2]); break;
         case RC_DRAW_IDX: x_draw_indexed(d, c->a[0], c->a[1], c->a[2], c->a[3], c->a[4]); break;
@@ -1360,12 +1439,13 @@ static void replay(Device *d, RFrame *f, RFrame *prev, float t) {
         case RC_CLEAR: x_clear(d, c->a[0], c->vlen ? (const int32_t *)(f->data + c->voff) : NULL, c->a[2], c->a[3], c->z, c->a[4]); break;
         }
     }
-    tilt_ref = NULL; replay_t = 1;
+    tilt_ref = NULL; replay_t = 1; cur_anchor = 0;
     st_load(d, &live);
 }
 static void interp_flush(Device *d) {   // draw what was recorded now; the rest of this tick draws directly
     RFrame *f = &rf[rcur];
     if (!rec_active()) return;
+    hud_groups(d, f);
     replay(d, f, NULL, 1);
     f->immediate = 1;
 }
@@ -1437,8 +1517,9 @@ void gl_present(Device *d) {
     if (!on_gl_thread()) return;
     RFrame *f = &rf[rcur], *prev = &rf[rcur ^ 1];
     int k = interp_frames();
-    if (k > 1 && !f->immediate) {
-        if (prev->valid && f->ncmd) {
+    if ((k > 1 || gl_hud_wide) && !f->immediate) {
+        hud_groups(d, f);
+        if (k > 1 && prev->valid && f->ncmd) {
             match_frames(f, prev);
             for (int i = 1; i < k; i++) { replay(d, f, prev, (float)i / (float)k); x_present(d); }
         }
@@ -1450,6 +1531,11 @@ void gl_present(Device *d) {
         f->valid = 0;
     }
     rcur ^= 1;
+    if (gl_interp_want && gl_interp_want != interp_k) {
+        interp_k = gl_interp_want < 1 ? 1 : gl_interp_want > 8 ? 8 : gl_interp_want;
+        rf[0].valid = rf[1].valid = 0;
+        fprintf(stderr, "[gl] now %d frames shown per game tick\n", interp_k);
+    }
     RFrame *n = &rf[rcur];
     n->ncmd = n->nst = 0; n->ndata = 0; n->immediate = 0; n->valid = 0;
 }

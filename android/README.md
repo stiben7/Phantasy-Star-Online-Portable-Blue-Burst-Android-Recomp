@@ -70,3 +70,18 @@ The game itself ticks at 30 Hz. The port shows 60 frames per second by recording
 and drawing an extra frame between two ticks, with the camera and every object's position, rotation
 and moving vertices blended halfway. Camera cuts and objects that jump are not blended. This adds
 about half a tick (17 ms) of delay. `PSO_INTERP` sets the frames shown per tick (default 2, 1 = off).
+
+## Settings overlay
+
+A small gear button floats over the game (drag it anywhere); tapping it, or holding Select and
+pressing Start on the controller, opens the settings panel. The panel works by touch or with the
+d-pad and A; Back or a tap outside closes it. Changes apply at once and are saved on the device:
+
+- Camera: turn speed, tilt speed, invert left/right and up/down, the game's auto camera.
+- Frame rate: 30, 60 (default) or 120 (switches the display to 120 Hz).
+- Texture filtering: off or 2x-16x anisotropic.
+- Widescreen HUD (default on): the status panel (HP/TP, level, name) sits at the left screen edge
+  instead of the edge of the game's centred 4:3 area.
+- The floating button can be hidden; Select + Start still opens the panel.
+
+A setting never changed in the panel keeps its default or its environment variable from env.txt.

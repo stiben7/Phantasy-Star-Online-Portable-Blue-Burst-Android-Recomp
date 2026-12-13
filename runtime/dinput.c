@@ -266,7 +266,7 @@ const ImportDef dinput_imports[] = {
 int cam_follow = -1;
 void camera_follow_probe(Cpu *c) {
     if (cam_follow < 0) { const char *e = getenv("PSO_CAM_FOLLOW"); cam_follow = e && atoi(e); }
-    if (cam_follow) return;
+    if (cam_follow > 0) return;
     uint32_t o = R32(ECX), state = LD32(o + 0xf8);
     if (state == 2) { ST32(o + 0xf8, 0); ST32(o + 0xf4, 0); }
     else if (state == 1 && !(LD32(o + 0xfc) & 1)) ST32(o + 0x10c, LD32(o + 0x30));
@@ -279,14 +279,24 @@ void camera_follow_probe(Cpu *c) {
 // change) hand the angle back to the game.
 int cam_manual;
 float cam_hold, cam_hold_prev;   // chosen pitch now and at the previous tick (the drawn frames blend them)
+// Settings (the overlay changes them live; the environment variables give the starting values).
+float cam_sens_x = 1, cam_sens_y = 1;   // turn and tilt speed multipliers
+int cam_invert_x, cam_invert_y;
+void camera_settings_init(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    const char *s = getenv("PSO_CAM_INVERT"); cam_invert_x = s && atoi(s);
+    s = getenv("PSO_CAM_INVERT_Y"); cam_invert_y = s && atoi(s);
+    if (cam_follow < 0) { s = getenv("PSO_CAM_FOLLOW"); cam_follow = s && atoi(s); }
+}
 void camera_frame(void) {
-    static int init, invert, invert_y; static float spin;
+    static int init; static float spin;
     static uint32_t last_cam;
     if (!init) {
         init = 1;
+        camera_settings_init();
         const char *s = getenv("CAM_SPIN"); spin = s ? (float)atof(s) : 0;
-        s = getenv("PSO_CAM_INVERT"); invert = s && atoi(s);
-        s = getenv("PSO_CAM_INVERT_Y"); invert_y = s && atoi(s);
     }
     cam_hold_prev = cam_hold;
     {
@@ -304,7 +314,7 @@ void camera_frame(void) {
                 cam_manual = 1;
             }
             float r = (y > 0 ? y - 0.2f : y + 0.2f) / 0.8f;
-            cam_hold += (invert_y ? -r : r) * 0.035f;
+            cam_hold += (cam_invert_y ? -r : r) * 0.035f * cam_sens_y;
             if (cam_hold < -0.35f) cam_hold = -0.35f;
             if (cam_hold > 0.8f) cam_hold = 0.8f;
         }
@@ -330,8 +340,8 @@ void camera_frame(void) {
         static uint32_t warned; if (warned != LD32(cam)) { warned = LD32(cam); fprintf(stderr, "[camera] unknown camera class %08x: not turned\n", warned); }
         return;
     }
-    int32_t step = (int32_t)lroundf((x > 0 ? x - 0.2f : x + 0.2f) / 0.8f * 0x300);
-    if (invert) step = -step;
+    int32_t step = (int32_t)lroundf((x > 0 ? x - 0.2f : x + 0.2f) / 0.8f * 0x300 * cam_sens_x);
+    if (cam_invert_x) step = -step;
     ST32(cam + 0x210, (LD32(cam + 0x210) - (uint32_t)step) & 0xFFFF);   // yaw the camera eases toward
     ST32(cam + 0x194, LD32(cam + 0x194) - (uint32_t)step);              // current yaw
     ST32(cam + 0x178, LD32(cam + 0x1a0)); ST32(cam + 0x180, LD32(cam + 0x1a8));

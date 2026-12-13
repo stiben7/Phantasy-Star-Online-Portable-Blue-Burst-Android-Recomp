@@ -119,6 +119,14 @@ static void toggle_keyboard(void) {   // PsoActivity.toggleKeyboard (focuses its
     (*e)->DeleteLocalRef(e, cAct);
     fprintf(stderr, "[input] soft keyboard toggled\n");
 }
+static void open_settings(void) {   // PsoActivity.openSettings (the overlay panel)
+    JNIEnv *e = main_env();
+    jobject act = g_app->activity->clazz;
+    jclass cAct = (*e)->GetObjectClass(e, act);
+    (*e)->CallVoidMethod(e, act, (*e)->GetMethodID(e, cAct, "openSettings", "()V"));
+    if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionDescribe(e); (*e)->ExceptionClear(e); }
+    (*e)->DeleteLocalRef(e, cAct);
+}
 static int key_char(int device, int ak, int meta) {   // KeyCharacterMap.load(device).get(keycode, meta)
     JNIEnv *e = main_env();
     jclass c = (*e)->FindClass(e, "android/view/KeyCharacterMap");
@@ -155,6 +163,43 @@ JNIEXPORT void JNICALL Java_com_psobb_port_PsoActivity_nativeText(JNIEnv *e, jcl
 }
 JNIEXPORT void JNICALL Java_com_psobb_port_PsoActivity_nativeKey(JNIEnv *e, jclass c, jint k, jboolean down) {
     key_full(k, down, 0); (void)e; (void)c;
+}
+// ---- settings overlay (PsoActivity): live values, by name ------------------------------------------
+extern float cam_sens_x, cam_sens_y;
+extern int cam_invert_x, cam_invert_y, cam_follow;
+extern volatile int gl_interp_want, gl_aniso, gl_hud_wide;
+extern int gl_interp_get(void);
+extern void camera_settings_init(void);
+JNIEXPORT void JNICALL Java_com_psobb_port_PsoActivity_nativeSetting(JNIEnv *e, jclass c, jstring key, jfloat v) {
+    const char *k = (*e)->GetStringUTFChars(e, key, NULL);
+    camera_settings_init();
+    if (!strcmp(k, "turn_speed")) cam_sens_x = v;
+    else if (!strcmp(k, "tilt_speed")) cam_sens_y = v;
+    else if (!strcmp(k, "invert_x")) cam_invert_x = v != 0;
+    else if (!strcmp(k, "invert_y")) cam_invert_y = v != 0;
+    else if (!strcmp(k, "auto_camera")) cam_follow = v != 0;
+    else if (!strcmp(k, "fps")) gl_interp_want = v >= 120 ? 4 : v >= 60 ? 2 : 1;
+    else if (!strcmp(k, "aniso")) gl_aniso = (int)v;
+    else if (!strcmp(k, "hud_wide")) gl_hud_wide = v != 0;
+    fprintf(stderr, "[settings] %s = %g\n", k, v);
+    (*e)->ReleaseStringUTFChars(e, key, k);
+    (void)c;
+}
+JNIEXPORT jfloat JNICALL Java_com_psobb_port_PsoActivity_nativeGetSetting(JNIEnv *e, jclass c, jstring key) {
+    const char *k = (*e)->GetStringUTFChars(e, key, NULL);
+    camera_settings_init();
+    float v = 0;
+    if (!strcmp(k, "turn_speed")) v = cam_sens_x;
+    else if (!strcmp(k, "tilt_speed")) v = cam_sens_y;
+    else if (!strcmp(k, "invert_x")) v = (float)cam_invert_x;
+    else if (!strcmp(k, "invert_y")) v = (float)cam_invert_y;
+    else if (!strcmp(k, "auto_camera")) v = cam_follow > 0;
+    else if (!strcmp(k, "fps")) v = (float)(gl_interp_get() * 30);
+    else if (!strcmp(k, "aniso")) v = (float)gl_aniso;
+    else if (!strcmp(k, "hud_wide")) v = (float)gl_hud_wide;
+    (*e)->ReleaseStringUTFChars(e, key, k);
+    (void)c;
+    return v;
 }
 extern int gl_ime_h;
 JNIEXPORT void JNICALL Java_com_psobb_port_PsoActivity_nativeImeHeight(JNIEnv *e, jclass c, jint px) {
@@ -208,6 +253,12 @@ static int pad_button_of(int ak) {
 }
 static int pad_key(int ak, int down) {   // a gamepad key event: 1 if it went to the DirectInput pad
     int b = pad_button_of(ak), d = ak == AKEYCODE_DPAD_UP ? 0 : ak == AKEYCODE_DPAD_DOWN ? 1 : ak == AKEYCODE_DPAD_LEFT ? 2 : ak == AKEYCODE_DPAD_RIGHT ? 3 : -1;
+    // Select held + Start: the settings overlay (neither press reaches the game)
+    if (down && ((b == 7 && (di_pad_buttons & (1u << 6))) || (b == 6 && (di_pad_buttons & (1u << 7))))) {
+        di_pad_buttons &= ~((1u << 6) | (1u << 7)); di_pad_latch &= ~((1u << 6) | (1u << 7));
+        open_settings();
+        return 1;
+    }
     if (b >= 0) { if (down) { di_pad_buttons |= 1u << b; di_pad_latch |= 1u << b; } else di_pad_buttons &= ~(1u << b); }
     if (d >= 0) { pad_dpad[d] = down; pad_pov(); if (down) di_pad_pov_latch = di_pad_pov; }
     if (input_trace && (b >= 0 || d >= 0)) fprintf(stderr, "[input] pad %s %s\n", b >= 0 ? "button" : "dpad", down ? "down" : "up");
